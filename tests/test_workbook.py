@@ -196,3 +196,59 @@ def test_showcase_runs_its_uncertainty_from_the_project_file():
     p = Project.from_yaml(SHOWCASE)
     assert p.uncertainty["enabled"] is True
     assert p.uncertainty["realisations"] >= 40
+
+
+def test_the_template_design_does_not_change_what_is_read(tmp_path):
+    """Cover page, colours and drop-downs only: the reader still finds everything."""
+    from openpyxl import load_workbook
+
+    os.chdir(REPO)
+    path = str(tmp_path / "template.xlsx")
+    project = Project.from_yaml(SHOWCASE)
+    workbook.to_excel(project, path, template=True)
+    wb = load_workbook(path)
+    # every sheet is listed on the cover, and every link leads to a real sheet
+    links = [c.hyperlink.location or c.hyperlink.target
+             for row in wb["Read me"].iter_rows() for c in row if c.hyperlink]
+    targets = {t.lstrip("#").split("!")[0].strip("'") for t in links}
+    assert targets == set(wb.sheetnames) - {"Read me"}
+    # headers stay in row 1 (row 2 on Penetrations, under its unit line)
+    for title in ("Injection zones", "Wells", "Faults", "Project", "USDW"):
+        assert wb[title]["A1"].value in ("name", "key")
+    assert str(wb["Penetrations"]["A1"].value).startswith("coordinate_unit:")
+    assert wb["Penetrations"]["A2"].value == "name"
+    # a cover page is never mistaken for input
+    back = Project.from_dict(workbook.from_excel(path))
+    assert len(back.wells) == len(project.wells)
+    assert back.injection_zone.thickness == project.injection_zone.thickness
+
+
+def test_every_drop_down_choice_is_one_containment_accepts(tmp_path):
+    from openpyxl import load_workbook
+
+    os.chdir(REPO)
+    path = str(tmp_path / "template.xlsx")
+    workbook.to_excel(Project.from_yaml(SHOWCASE), path, template=True)
+    tried = 0
+    for title in ("Units", "Model", "Threshold", "Uncertainty"):
+        for key, options in workbook._CHOICES[title].items():
+            for option in options:
+                wb = load_workbook(path)
+                row = next((r for r in wb[title].iter_rows(min_row=2)
+                            if r[0].value == key), None)
+                if row is None:
+                    continue
+                row[2].value = option
+                out = str(tmp_path / "one.xlsx")
+                wb.save(out)
+                Project.from_dict(workbook.from_excel(out))
+                tried += 1
+    assert tried >= 25
+
+
+def test_well_list_numbers_are_numbers_only_when_nothing_is_lost():
+    for text, value in (("1953", 1953), ("28.790051", 28.790051), ("-95.75", -95.75)):
+        assert workbook._number(text) == value
+    for text in ("007", "28.80", "1e3", "nan", "420;5750", "42-000-00001", "", None):
+        got = workbook._number(text)
+        assert got == text or (text == "nan" and str(got) == "nan")

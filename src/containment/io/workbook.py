@@ -21,6 +21,8 @@ import csv
 import os
 from typing import Any
 
+from . import sheet_style as look
+
 # Sheets that hold a flat key/value list rather than a table.
 _KV_SHEETS = {
     "Project": "project",
@@ -49,8 +51,51 @@ _WELL_COLUMNS = ["name", "kind", "zone", "latitude", "longitude", "x", "y",
                  "start_date", "stop_date", "max_bhp", "radius", "schedule",
                  "interval", "open_top_depth", "open_thickness"]
 
-_HEADER_FILL = "DDE6F2"
-_FILL_IN = "FFF2CC"                 # pale yellow: the cells the user fills in
+# Drop-down choices on the key/value sheets: sheet -> key -> values. They only
+# suggest; every spelling the units module knows can still be typed.
+_CHOICES = {
+    "Units": {"length": ("ft", "m", "km", "mi"), "depth": ("ft", "m"),
+              "pressure": ("psi", "MPa", "kPa", "bar"), "temperature": ("F", "C", "K"),
+              "permeability": ("mD", "D", "m2"),
+              "rate": ("MMT/yr", "t/day", "t/yr", "kg/s"),
+              "time": ("yr", "day")},
+    "Offshore": {"reference": ("mud_line", "first_permeable")},
+    "Threshold": {"method": ("auto", "method1", "method2", "method2b", "mud_column")},
+    "Model": {"engine": ("ve", "analytical"),
+              "boundary": ("constant_pressure", "infinite", "noflow")},
+    "Uncertainty": {"enabled": ("TRUE", "FALSE")},
+}
+_COLUMN_CHOICES = {
+    "Wells": {"kind": ("injector", "extractor")},
+    "Faults": {"coordinates": ("latlon", "xy")},
+    "Penetrations": {"status": ("active", "shut-in", "plugged", "abandoned", "unknown"),
+                     "plug_material": ("cement", "mud", "unknown"),
+                     "cased": ("yes", "no"), "records_complete": ("yes", "no"),
+                     "mit_passed": ("yes", "no")},
+}
+# sheet, what it holds, and whether every project needs it (cover page)
+_SHEETS = [
+    ("Project", "Name, operator, permit, start date and map coordinates", "always"),
+    ("Units", "The units every other sheet is written in. Check this sheet first", "always"),
+    ("Injection zones", "One row per zone, with its confining zone. Several rows make a "
+                        "stacked completion", "always"),
+    ("USDW", "The drinking-water interval that the rule protects", "onshore"),
+    ("Offshore", "Water depth and reference. Leave it blank for an onshore project",
+     "offshore"),
+    ("Wells", "Injectors, extractors and their rates or schedules. open_thickness marks a "
+              "staged completion", "always"),
+    ("Penetrations", "Existing wells to screen for corrective action", "if known"),
+    ("Faults", "Sealing or partly sealing faults", "if any"),
+    ("Threshold", "How the critical pressure is computed", "check"),
+    ("Relative permeability", "How CO2 and brine flow past each other", "check"),
+    ("Model", "Engine, boundary, grid and end year", "check"),
+    ("Plume", "The saturation that counts as plume", "check"),
+    ("Uncertainty", "Tornado and Monte Carlo settings. Off unless you switch it on",
+     "optional"),
+    ("Input guide", "Why each input is needed, its usual range, what to use when it is "
+                    "missing, and the sources", "reference"),
+]
+
 YOUR_VALUE = "your value"
 EXAMPLE_VALUE = "example value"
 _ROWS_TO_FILL = 40                  # blank, shaded rows offered under each table
@@ -107,25 +152,6 @@ def _unflatten(rows) -> dict:
     return out
 
 
-def _style_header(ws, ncols: int) -> None:
-    from openpyxl.styles import Alignment, Font, PatternFill
-
-    fill = PatternFill("solid", fgColor=_HEADER_FILL)
-    for col in range(1, ncols + 1):
-        cell = ws.cell(row=1, column=col)
-        cell.font = Font(bold=True)
-        cell.fill = fill
-        cell.alignment = Alignment(vertical="center", wrap_text=True)
-    ws.freeze_panes = "A2"
-
-
-def _autosize(ws, limit: int = 46) -> None:
-    for col in ws.columns:
-        width = max((len(str(c.value)) for c in col if c.value is not None),
-                    default=8)
-        ws.column_dimensions[col[0].column_letter].width = min(width + 2, limit)
-
-
 # key on a key/value sheet -> entry in containment.inputs_guide
 _GUIDE_KEYS = {
     "USDW": {"base_depth": "usdw_base", "initial_pressure": "usdw_p",
@@ -174,50 +200,110 @@ def _kv_sheet(wb, title: str, data: dict, note: str = "",
     The reader takes 'your value' where it is filled and the value beside it
     where it is blank, so a user fills in only what their project changes.
     """
-    from openpyxl.styles import Alignment, PatternFill
-
     from .. import inputs_guide as ig
 
     ws = wb.create_sheet(title)
     guide = _GUIDE_KEYS.get(title, {})
     ws.append(["key", value_label, YOUR_VALUE, "typical range", "why Containment uses it"]
               if guide else ["key", value_label, YOUR_VALUE])
-    fill = PatternFill("solid", fgColor=_FILL_IN)
+    ncols = 5 if guide else 3
+    for letter, width in zip("ABCDE", (25, 34, 24, 34, 86), strict=True):
+        ws.column_dimensions[letter].width = width
     for key, value in _flatten(data):
         ws.append([key, value, None,
                    *_guide_cells(guide.get(key), (depths or {}).get(key))])
-        ws.cell(ws.max_row, 3).fill = fill
+        r = ws.max_row
+        for c in range(1, ncols + 1):
+            cell = ws.cell(r, c)
+            cell.border = look.box()
+            cell.font = look.font()
+            cell.alignment = look.align("left", indent=1)
+            if r % 2:
+                cell.fill = look.fill(look.BAND)
+        ws.cell(r, 1).font = look.font(bold=True, color=look.NAVY)
+        ws.cell(r, 2).font = look.font(italic=True, color=look.GREY)
+        look.your_cell(ws.cell(r, 3))
+        options = _CHOICES.get(title, {}).get(key)
+        if options:
+            look.choices(ws, f"C{r}", options, prompt="Common values are in the list.")
         if guide.get(key) in ig.OPTIONS:
-            ws.cell(ws.max_row, 5).alignment = Alignment(wrap_text=True, vertical="top")
+            ws.cell(r, 5).alignment = look.align("left", "top", indent=1)
+    look.header(ws, ncols)
+    ws.cell(1, 3).font = look.font(bold=True, color=look.NAVY)
+    ws.cell(1, 3).fill = look.fill("FFD966")
+    look.fit_rows(ws, 2, ws.max_row)
     if note:
         ws.append([])
         ws.append(["note", note])
-    _style_header(ws, 5 if guide else 3)
-    ws.cell(1, 3).fill = fill
-    _autosize(ws)
-    ws.column_dimensions["C"].width = 16
-    if guide:
-        ws.column_dimensions["E"].width = 90
+        r = ws.max_row
+        ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=ncols)
+        ws.cell(r, 1).font = look.font(bold=True, color=look.TEAL)
+        ws.cell(r, 1).alignment = look.align("left", "top", indent=1)
+        ws.cell(r, 2).font = look.font(color=look.NAVY)
+        ws.cell(r, 2).fill = look.fill(look.PALE)
+        ws.cell(r, 2).alignment = look.align("left", "top", indent=1)
+        ws.row_dimensions[r].height = 13.2 * look.lines(note, 150 if guide else 55) + 12
+    ws.freeze_panes = "B2"
+    look.page(ws, repeat="1:1")
 
 
-def _table_sheet(wb, title: str, rows: list[dict], columns: list[str]) -> None:
+def _number(text):
+    """A CSV number as a number, but only if it is written back the same way.
+
+    Excel flags digits stored as text on every cell; "007" or "28.80" stay text
+    so the well list reads back exactly as it was.
+    """
+    for kind in (int, float):
+        try:
+            value = kind(text)
+        except (TypeError, ValueError):
+            continue
+        if str(value) == text:
+            return value
+    return text
+
+
+def _table_sheet(wb, title: str, rows: list[dict], columns: list[str],
+                 banner: str = "") -> None:
+    """One row per item. ``banner`` is a line above the header (Penetrations)."""
     from openpyxl.comments import Comment
-    from openpyxl.styles import PatternFill
+    from openpyxl.utils import get_column_letter
 
     from .. import inputs_guide as ig
 
     ws = wb.create_sheet(title)
+    top = 2 if banner else 1
+    if banner:
+        ws.append([banner])
     ws.append(columns)
     for row in rows:
         ws.append([row.get(c) for c in columns])
-    _style_header(ws, len(columns))
-    _autosize(ws)
+    look.header(ws, len(columns), row=top, height=36)
+    last = top + len(rows) + _ROWS_TO_FILL
+    for i, col in enumerate(columns, start=1):
+        longest = max((len(str(row.get(col))) for row in rows if row.get(col) is not None),
+                      default=0)
+        ws.column_dimensions[get_column_letter(i)].width = min(
+            44, max(13, longest + 4, len(col) + 4))
+        options = _COLUMN_CHOICES.get(title, {}).get(col)
+        if options:
+            letter = get_column_letter(i)
+            look.choices(ws, f"{letter}{top + 1}:{letter}{last}", options)
     # A table is filled in place, one row per item: shade every cell a user
     # may edit, plus blank rows below for the rows they add.
-    fill = PatternFill("solid", fgColor=_FILL_IN)
-    for r in range(2, len(rows) + 2 + _ROWS_TO_FILL):
+    for r in range(top + 1, last + 1):
+        ws.row_dimensions[r].height = 18
         for c in range(1, len(columns) + 1):
-            ws.cell(r, c).fill = fill
+            cell = ws.cell(r, c)
+            look.your_cell(cell)
+            cell.font = look.font(bold=c == 1, color=look.NAVY)
+            cell.alignment = look.align("left" if c == 1 else None, wrap=False)
+    if banner:
+        ws["A1"].font = look.font(italic=True, color=look.TEAL)
+        ws["A1"].alignment = look.align("left", wrap=False)
+        ws.row_dimensions[1].height = 20
+    ws.freeze_panes = f"B{top + 1}"
+    look.page(ws, repeat=f"{top}:{top}")
     # hover notes on the headers: range and reason, as in the browser form
     for i, col in enumerate(columns, start=1):
         gkey = _COLUMN_GUIDE.get(title, {}).get(col)
@@ -227,13 +313,11 @@ def _table_sheet(wb, title: str, rows: list[dict], columns: list[str]) -> None:
             text = ((rng[0].upper() + rng[1:] + ".\n") if rng else "") + "Why: " + info.why
             c = Comment(text, "Containment")
             c.width, c.height = 320, 160
-            ws.cell(row=1, column=i).comment = c
+            ws.cell(row=top, column=i).comment = c
 
 
 def _input_guide_sheet(wb) -> None:
     """Every input with what it is, why it is used, its range and sources."""
-    from openpyxl.styles import Alignment
-
     from .. import inputs_guide as ig
 
     ws = wb.create_sheet("Input guide")
@@ -251,13 +335,110 @@ def _input_guide_sheet(wb) -> None:
                    ig.range_text(info.key).replace("typical ", ""), pl, info.seen,
                    info.if_missing, ig.BLANK.get(info.key, "required"),
                    "\n".join(info.sources)])
-    _style_header(ws, len(cols))
-    for letter, width in zip("ABCDEFGHIJK", (28, 34, 9, 40, 60, 30, 18, 30, 60, 40, 90),
+    look.header(ws, len(cols))
+    for letter, width in zip("ABCDEFGHIJK", (28, 34, 11, 40, 60, 30, 18, 30, 60, 40, 90),
                              strict=True):
         ws.column_dimensions[letter].width = width
     for row in ws.iter_rows(min_row=2):
         for c in row:
-            c.alignment = Alignment(wrap_text=True, vertical="top")
+            c.alignment = look.align("left", "top")
+            c.font = look.font(bold=c.column == 1, color=look.NAVY if c.column == 1 else None)
+            c.border = look.box()
+            if c.row % 2:
+                c.fill = look.fill(look.BAND)
+    look.fit_rows(ws, 2, ws.max_row)
+    ws.freeze_panes = "B2"
+    look.page(ws, tab=look.GREY, repeat="1:1")
+
+
+def _cover_sheet(wb, template: bool) -> None:
+    """The Read me sheet: what to do, what the colours mean, where things are."""
+    ws = wb["Read me"]
+    for letter, width in zip("ABCDE", (3, 26, 70, 15, 3), strict=True):
+        ws.column_dimensions[letter].width = width
+
+    def put(r, col, text, *, bg=None, height=None, wrap=True, **fnt):
+        c = ws.cell(r, col, text)
+        c.font = look.font(**fnt)
+        c.alignment = look.align("left", wrap=wrap, indent=1)
+        if bg:
+            c.fill = look.fill(bg)
+        if height:
+            ws.row_dimensions[r].height = height
+        return c
+
+    def band(r, colour, height):
+        for col in range(1, 6):
+            ws.cell(r, col).fill = look.fill(colour)
+        ws.row_dimensions[r].height = height
+
+    band(1, look.NAVY, 40)
+    band(2, look.NAVY, 24)
+    put(1, 2, "Containment project workbook", size=20, bold=True, color="FFFFFF",
+        bg=look.NAVY, wrap=False)
+    put(2, 2, "Class VI Area of Review, corrective action and post-injection site care",
+        size=11, color="D6E6EE", bg=look.NAVY, wrap=False)
+    band(3, look.BLUE, 5)
+
+    def heading(r, text):
+        put(r, 2, text, size=13, bold=True, color=look.TEAL, height=26, wrap=False)
+
+    r = 5
+    heading(r, "How to use it")
+    steps = [
+        ("1   Check the units", "Open the Units sheet first. Nothing is converted, so a change "
+                                "there changes the meaning of every number in this file."),
+        ("2   Fill in the yellow cells", "On a list sheet, type your number under 'your value'. "
+                                         "A blank cell uses the value beside it."),
+        ("3   Replace the table rows", "On Injection zones, Wells, Faults and Penetrations, "
+                                       "write over the rows shown and add yours below them. "
+                                       "Delete the rows you do not need."),
+        ("4   Save and upload", "In Containment, open the Start page, choose 'Open a project "
+                                "file' and pick this file. Or run: containment run "
+                                "project.xlsx"),
+    ]
+    for a, b in steps:
+        r += 1
+        put(r, 2, a, bold=True, color=look.NAVY, bg=look.PALE)
+        put(r, 3, b)
+        ws.merge_cells(start_row=r, start_column=3, end_row=r, end_column=4)
+        ws.row_dimensions[r].height = 13.2 * look.lines(b, 84) + 10
+        for col in (2, 3, 4):
+            ws.cell(r, col).border = look.box()
+
+    r += 2
+    heading(r, "What the colors mean")
+    r += 1
+    look.your_cell(put(r, 2, "yellow"))
+    put(r, 3, "You fill this in.", height=20)
+    r += 1
+    put(r, 2, "grey italic", italic=True, color=look.GREY, height=20)
+    put(r, 3, "An example value. It is used where 'your value' is blank, and the run tells you "
+              "on which sheets." if template else
+              "The value in this project. It is used where 'your value' is blank.", height=32)
+    r += 1
+    put(r, 2, "white on teal", bold=True, color="FFFFFF", bg=look.TEAL)
+    put(r, 3, "Headings. Do not rename or move them, or the sheets: Containment finds your "
+              "numbers by these names.", height=32)
+
+    r += 2
+    heading(r, "What is on each sheet (click a name to open it)")
+    r += 1
+    for col, text in ((2, "sheet"), (3, "what it holds"), (4, "fill in")):
+        c = put(r, col, text, bold=True, color="FFFFFF", bg=look.TEAL, height=22)
+        c.border = look.box("FFFFFF")
+    for name, what, when in _SHEETS:
+        r += 1
+        a = put(r, 2, name, bold=True, color=look.BLUE, underline="single")
+        a.hyperlink = f"#'{name}'!A1"
+        put(r, 3, what)
+        put(r, 4, when, color=look.TEAL, bold=when == "always")
+        ws.row_dimensions[r].height = 13.2 * look.lines(what, 68) + 8
+        for col in (2, 3, 4):
+            ws.cell(r, col).border = look.box()
+            if r % 2:
+                ws.cell(r, col).fill = look.fill(look.BAND)
+    look.page(ws, tab=look.NAVY, landscape=False)
 
 
 # ==========================================================================
@@ -278,56 +459,7 @@ def to_excel(project, path: str, *, penetrations_csv: str | None = None,
     wb.remove(wb.active)
 
     # ---- read me
-    ws = wb.create_sheet("Read me")
-    for line in [
-        ["Containment project workbook"],
-        [],
-        ["This workbook holds every input one run needs. Fill it in, save it,"],
-        ["and load it with:"],
-        [],
-        ["    containment run project.xlsx"],
-        [],
-        ["or in the browser app, choose 'Open a project file' on the Start page"],
-        ["and pick this file."],
-        [],
-        ["Fill in the yellow cells. On the key/value sheets (Project, Units,"],
-        ["USDW, Threshold, Model, Uncertainty and so on) type your number in the"],
-        ["'your value' column: Containment uses it where it is filled and the"],
-        ["value beside it where it is blank. When the value beside it is an"],
-        ["example value, the run lists the sheets where examples were used."],
-        ["On the table sheets (Injection zones, Wells, Faults, Penetrations)"],
-        ["edit or replace the rows in place; the yellow rows below them are"],
-        ["for the wells or zones you add."],
-        [],
-        ["Numbers are in the units declared on the Units sheet. Nothing is"],
-        ["converted when this file is written or read, so changing a unit on"],
-        ["that sheet changes how every number on the others is interpreted."],
-        [],
-        ["Sheets:"],
-        ["  Project               name, operator, permit, start date, CRS"],
-        ["  Units                 the units every other sheet is written in"],
-        ["  Injection zones       one row per zone; several rows is a stacked"],
-        ["                        completion, each with its own confining zone"],
-        ["  USDW                  the interval being protected"],
-        ["  Offshore              leave blank onshore; offshore (no USDW), give"],
-        ["                        water_depth and the USDW sheet is ignored"],
-        ["  Relative permeability the two-phase flow functions"],
-        ["  Threshold             how the critical pressure is computed"],
-        ["  Model                 engine, boundary, grid, horizon"],
-        ["  Plume                 the saturation cutoff that counts as plume"],
-        ["  Wells                 injectors, extractors and their schedules;"],
-        ["                        open_thickness (and open_top_depth or an interval"],
-        ["                        name) marks a staged completion into a thin interval"],
-        ["  Faults                sealing or partly sealing traces"],
-        ["  Penetrations          the artificial penetrations to screen"],
-        ["  Uncertainty           tornado and Monte Carlo settings"],
-        ["  Input guide           why each input is needed, the range to expect,"],
-        ["                        what to use when the application does not say,"],
-        ["                        and the sources (ranges are in field units)"],
-    ]:
-        ws.append(line)
-    ws["A1"].font = __import__("openpyxl").styles.Font(bold=True, size=14)
-    ws.column_dimensions["A"].width = 74
+    wb.create_sheet("Read me")          # written last, by _cover_sheet
 
     # ---- key/value sheets
     label = EXAMPLE_VALUE if template else "value in this project"
@@ -402,31 +534,26 @@ def to_excel(project, path: str, *, penetrations_csv: str | None = None,
         with open(csv_path, newline="", encoding="utf-8-sig") as fh:
             rdr = csv.DictReader(fh)
             pen_cols = list(rdr.fieldnames or [])
-            pen_rows = [dict(r) for r in rdr]
+            pen_rows = [{k: _number(v) for k, v in r.items()} for r in rdr]
     if pen_rows:
-        _table_sheet(wb, "Penetrations", pen_rows, pen_cols)
-        ws = wb["Penetrations"]
-        ws.insert_rows(1)
-        ws["A1"] = (f"coordinate_unit: {pen_cfg.get('coordinate_unit', 'm')} "
-                    f"(source: {csv_path})")
-        ws["A1"].font = __import__("openpyxl").styles.Font(italic=True)
+        _table_sheet(wb, "Penetrations", pen_rows, pen_cols,
+                     banner=f"coordinate_unit: {pen_cfg.get('coordinate_unit', 'm')} "
+                            f"(source: {os.path.basename(csv_path)})")
     else:
-        _table_sheet(wb, "Penetrations", [], ["name", "api", "type", "status",
-                                              "latitude", "longitude",
-                                              "total_depth", "year_drilled",
-                                              "year_abandoned", "plug_depths", "plug_bases",
-                                              "plug_material", "cased",
-                                              "records_complete", "mit_passed",
-                                              "notes"])
-        ws = wb["Penetrations"]
-        ws.insert_rows(1)
         unit = (pen_cfg.get("coordinate_unit")
                 or (d.get("units") or {}).get("length") or "m")
-        ws["A1"] = (f"coordinate_unit: {unit} (x, y, total_depth and "
-                    f"plug_depths; give latitude/longitude or x/y)")
-        ws["A1"].font = __import__("openpyxl").styles.Font(italic=True)
+        _table_sheet(wb, "Penetrations", [],
+                     ["name", "api", "type", "status", "latitude", "longitude",
+                      "total_depth", "year_drilled", "year_abandoned", "plug_depths",
+                      "plug_bases", "plug_material", "cased", "records_complete",
+                      "mit_passed", "notes"],
+                     banner=f"coordinate_unit: {unit} (x, y, total_depth and "
+                            f"plug_depths; give latitude/longitude or x/y)")
 
     _input_guide_sheet(wb)
+    _cover_sheet(wb, template)
+    wb.properties.title = "Containment project workbook"
+    wb.properties.creator = "Containment"
     wb.save(path)
     return path
 
