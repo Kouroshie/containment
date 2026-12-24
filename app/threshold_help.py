@@ -122,6 +122,17 @@ def render(results, selected, label: str = "USDW", requested: str = "auto") -> N
         "them?), not a pressure test. A 'user override' row also shows n/a for the same reason.")
 
     # ---------------------------------------------------------------- 1 vs 2
+    if (m1 is not None and m1.regime != "underpressured" and selected is not None
+            and selected.method != "user override"
+            and selected.delta_p_psi > max(m1.delta_p_psi, 0.0)):
+        st.markdown(
+            f"**Compare with the equal-head value.** By EPA Eq-2 an open well full of the "
+            f"zone's own brine could take **{_f(max(m1.delta_p_psi, 0.0))} psi** more. The "
+            f"selected threshold, {_f(selected.delta_p_psi)} psi, is larger, so the pressure "
+            "front may be too small. EPA's Eq-3 assumes a zone that starts at a lower "
+            "pressure than this one. Containment keeps the selected number and shows a "
+            "warning. EPA's options 2 and 3 (leakage or dilution modelling) are the way to "
+            "settle it.")
     st.markdown("#### Method 1 and Method 2: the difference")
     st.markdown(
         "Both picture the same thing: an open well connecting the two formations, with the "

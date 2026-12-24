@@ -184,6 +184,24 @@ inapplicable** when that difference is not positive, because the remaining two
 routes - numerical wellbore-leakage modelling and a USDW dilution
 demonstration - are outside what a closed form can supply.
 
+### When EPA Eq-2 and Eq-3 disagree
+
+EPA calls a zone hydrostatic when Eq-2 is zero. At that pressure an open well
+full of injection-zone brine is already in balance with the USDW. Eq-3 is the
+same balance for a zone that starts lower, at
+`P_u + 0.5 g (rho_i + rho_u) dz`, where Eq-2 and Eq-3 give the same number.
+Used at or below Eq-2 = 0, Eq-3 and the over-pressurised offset therefore add
+the density contrast a second time, and the threshold can be too large. This
+follows from the algebra of Eq-1 to Eq-3; no publication was found that states
+it for the EPA guidance.
+
+The toolkit keeps EPA's published numbers so that they can be compared with an
+application. `with_equal_head_note()` attaches a warning with both values when
+the selected threshold is larger than Eq-2 allows (Eq-2 of 10 psi or less), and
+a second warning when Eq-2 is between 10 and 20 psi, because a small pressure
+error then changes the method. The next step in both cases is EPA option 2 or
+3: wellbore-leakage or dilution modelling.
+
 ### Where the threshold is evaluated
 
 `dP_c` is a function of depth, and the depth is a choice. The toolkit defaults

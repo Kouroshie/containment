@@ -261,7 +261,7 @@ class PISCResult:
             "verdict": (
                 f"Model support exists for a PISC period of about "
                 f"{fmt_years(need)} years after injection ceases, governed by "
-                f"{driver}. "
+                f"{driver}. The year is approximate: grid and time step can move it by decades. "
                 + ("This is shorter than the 50-year default, so an alternative "
                    "timeframe under 40 CFR 146.93(c) could be supported -- the "
                    "demonstration still requires the site-specific trapping, "

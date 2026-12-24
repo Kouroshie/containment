@@ -136,6 +136,74 @@ def test_method2_flagged_not_applicable_when_underpressured():
     assert any("hydrostatic" in w for w in r.warnings)
 
 
+@pytest.mark.parametrize("room_psi, noted, words", [
+    (200.0, False, ""), (15.0, True, "Method 2 (62.4 psi)"),
+    (9.0, True, "take only 9.0 psi more"), (0.0, True, "take only 0.0 psi more"),
+    (-30.0, True, "take only 0.0 psi more")])
+def test_equal_head_note_informs_but_never_changes_the_number(room_psi, noted, words):
+    du, di = U.length(1200, "ft"), U.length(6000, "ft")
+    rho_i, rho_u, p_u = 1060.0, 1000.0, U.pressure(520, "psi")
+    p_i = p_u + U.G * rho_i * (di - du) - U.pressure(room_psi, "psi")
+    res = [threshold.method1_thornhill(p_u, p_i, rho_i, du, di),
+           threshold.method2_nicot_uniform(rho_i, rho_u, du, di, p_i, p_u)]
+    if room_psi < -10:
+        res.append(threshold.overpressured_allowance(p_u, p_i, rho_i, rho_u, du, di))
+    best = threshold.recommended(res)
+    before, value, method = list(best.warnings), best.delta_p_critical, best.method
+    out = threshold.with_equal_head_note(best, res, "mud line")
+    assert (out.delta_p_critical, out.method) == (value, method)
+    assert best.warnings == before                 # the input is not modified
+    assert (len(out.warnings) == len(before) + 1) is noted
+    assert words in " ".join(out.warnings)
+    if room_psi <= 10:
+        assert f"selected threshold is {out.delta_p_psi:,.1f} psi" in out.warnings[-1]
+        assert "flows into the mud line" in out.warnings[-1]
+
+
+def test_equal_head_note_reaches_the_run_warnings():
+    """A hydrostatic site shows the note in the run, with the same threshold."""
+    from dataclasses import replace
+
+    from containment import workflow
+    from containment.config import Project
+    p = Project.from_dict({
+        "project": {"name": "hydrostatic"},
+        "units": {"length": "ft", "depth": "ft", "pressure": "psi", "temperature": "F",
+                  "permeability": "mD", "rate": "MMT/yr", "time": "yr",
+                  "compressibility": "1/psi"},
+        "formation": {
+            "injection_zone": {"top_depth": 6000, "thickness": 250, "porosity": 0.2,
+                               "permeability": 300, "temperature": 150,
+                               "salinity_ppm": 90000, "initial_pressure": 2600,
+                               "rock_compressibility": 5e-6},
+            "confining_zone": {"top_depth": 5700, "base_depth": 6000},
+            "usdw": {"base_depth": 1200, "initial_pressure": 520, "temperature": 80,
+                     "salinity_ppm": 800}},
+        "model": {"engine": "analytical", "boundary": "infinite", "end_year": 6,
+                  "grid": {"cell_size": 500, "half_width": 26400}},
+        "wells": [{"name": "INJ-1", "x": 0, "y": 0, "rate": 0.05, "start_year": 0,
+                   "stop_year": 3}]})
+    m1 = next(r for r in workflow.threshold_methods(p) if r.method.startswith("Method 1"))
+    zone = replace(p.injection_zone,
+                   initial_pressure=p.injection_zone.initial_pressure + m1.delta_p_critical)
+    p = replace(p, injection_zone=zone)
+    want = workflow.select_threshold(p, workflow.threshold_methods(p)).delta_p_critical
+    r = workflow.run(p, run_uncertainty=False)
+    assert r.selected_threshold.delta_p_critical == want
+    assert sum("EPA Eq-2 gives" in w for w in r.warnings) == 1
+
+
+def test_equal_head_note_leaves_a_supplied_threshold_alone():
+    du, di = U.length(1200, "ft"), U.length(6000, "ft")
+    p_u = U.pressure(520, "psi")
+    p_i = p_u + U.G * 1060.0 * (di - du)
+    res = [threshold.method1_thornhill(p_u, p_i, 1060.0, du, di)]
+    own = threshold.ThresholdResult(
+        method="user override", delta_p_critical=U.pressure(58, "psi"),
+        p_threshold_abs=p_i, initial_pressure=p_i, regime="n/a", citation="")
+    assert threshold.with_equal_head_note(own, res) is own
+
+
 def test_overpressured_path_flags_itself():
     du, di = U.length(1200, "ft"), U.length(6000, "ft")
     rho_i, rho_u = 1100.0, 1000.0

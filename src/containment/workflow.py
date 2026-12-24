@@ -408,7 +408,7 @@ def run_zone(p: Project, *, penetrations: list | None = None,
 
     say("computing threshold pressure")
     th_all = threshold_methods(p)
-    th = select_threshold(p, th_all)
+    th = threshold.with_equal_head_note(select_threshold(p, th_all), th_all, p.reference_label)
     warnings.extend(th.warnings)
 
     say("running the flow model")

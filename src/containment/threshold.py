@@ -505,9 +505,62 @@ def recommended(results: Sequence[ThresholdResult]) -> ThresholdResult:
     return best
 
 
+def with_equal_head_note(selected: ThresholdResult,
+                         results: Sequence[ThresholdResult],
+                         label: str = "USDW") -> ThresholdResult:
+    """Attach EPA Eq-2 to the selected threshold when the two disagree.
+
+    The number is never changed.  Eq-2 (Method 1) is what an open well full of
+    injection-zone brine can still take.  Eq-3 is the same balance for a zone
+    that starts at ``P_u + g dz (rho_i + rho_u)/2``, where Eq-2 equals Eq-3.
+    At or below Eq-2 = 0 the zone already balances a full brine column, so a
+    threshold built on Eq-3 is larger than the equal-head value.  EPA gives
+    these formulas for the hydrostatic and over-pressurised cases, so they are
+    kept, and the reviewer is told how far apart the two values are.
+    """
+    m1 = next((r for r in results if r.method.startswith("Method 1")), None)
+    if m1 is None or selected.method == "user override":
+        return selected
+    tol = 10.0  # psi, the classify_regime tolerance
+    eq2, value = m1.delta_p_psi, selected.delta_p_psi
+    note = ""
+    if eq2 <= tol and value > max(eq2, 0.0):
+        if selected.method.startswith("Method 3"):
+            why = ("The mud column depends on mud still standing in every old well, "
+                   "not on the brine balance. ")
+        elif selected.method.startswith("Method 2b"):
+            why = ""
+        else:
+            why = ("EPA Eq-3 assumes that the old well first holds a lighter, graded "
+                   "column, so at this starting pressure it can count the density "
+                   "contrast twice. ")
+        note = (
+            f"EPA Eq-2 gives {eq2:,.1f} psi for this zone, so an open well full of the "
+            f"zone's own brine could take only {max(eq2, 0.0):,.1f} psi more before it "
+            f"flows into the {label}. The selected threshold is {value:,.1f} psi. {why}"
+            "The pressure front may be too small. Ask for wellbore-leakage or dilution "
+            "modelling (EPA 816-R-13-005, Section 3.4.1, over-pressurized options 2 and 3)."
+        )
+    elif tol < eq2 <= 2.0 * tol:
+        m2 = next((r for r in results if r.method.startswith("Method 2 ")), None)
+        other = (f" ({m2.delta_p_psi:,.1f} psi)"
+                 if m2 is not None and m2.delta_p_critical > 0 else "")
+        note = (
+            f"EPA Eq-2 gives only {eq2:,.1f} psi. Just below this, at {tol:.0f} psi, the "
+            f"site counts as hydrostatic and Method 2{other} replaces Method 1, so a "
+            "small error in the measured pressures or the brine density can change the "
+            "method and the AoR. Confirm both pressures and the density."
+        )
+    if not note:
+        return selected
+    out = ThresholdResult(**{**selected.__dict__})
+    out.warnings = list(selected.warnings) + [note]
+    return out
+
+
 __all__ = [
     "ThresholdResult", "classify_regime", "method1_thornhill",
     "method2_nicot_uniform", "method_variable_density_column",
     "method_mud_column", "overpressured_allowance", "compare_methods",
-    "recommended", "EPA_AOR_GUIDANCE",
+    "recommended", "with_equal_head_note", "EPA_AOR_GUIDANCE",
 ]
