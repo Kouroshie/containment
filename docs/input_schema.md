@@ -397,7 +397,8 @@ CSV columns, all optional except `name`, `x`, `y`:
 | `status` | active, shut-in, plugged, abandoned, unknown |
 | `total_depth` | in `coordinate_unit`. **Missing depth is flagged**: 40 CFR 146.84(c)(2) requires it |
 | `year_drilled`, `year_abandoned` | pre-1952 abandonment routes to field testing; abandonment year also drives the Texas well-history note (1967 RRC Rule 14, 1919), and a pre-1930 drilling year with no depth notes a probably shallow well |
-| `plug_depths` | semicolon separated, e.g. `500;5800;6400` |
+| `plug_depths` | cement plug **tops**, semicolon separated, e.g. `500;5800;6400` |
+| `plug_bases` | plug bases in the same order, optional; needed to credit a plug that starts above the confining zone |
 | `plug_material` | cement, mechanical, bridge plug, mud, unknown |
 | `cased` | true/false. Uncased holes get a Texas closure note by longitude (east of 99 W probably closed, west of it open) |
 | `records_complete` | true/false. **Blank means unknown, which routes to field testing** |

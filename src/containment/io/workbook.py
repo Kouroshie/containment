@@ -414,7 +414,7 @@ def to_excel(project, path: str, *, penetrations_csv: str | None = None,
         _table_sheet(wb, "Penetrations", [], ["name", "api", "type", "status",
                                               "latitude", "longitude",
                                               "total_depth", "year_drilled",
-                                              "year_abandoned", "plug_depths",
+                                              "year_abandoned", "plug_depths", "plug_bases",
                                               "plug_material", "cased",
                                               "records_complete", "mit_passed",
                                               "notes"])

@@ -367,6 +367,7 @@ def method_mud_column(p_inj: float, depth_inj: float,
             "p_inj_psi": U.pressure_out(p_inj, "psi"),
         },
         warnings=warn,
+        applicable=dp > 0,
     )
 
 
@@ -477,7 +478,9 @@ def recommended(results: Sequence[ThresholdResult]) -> ThresholdResult:
     smallest ``dP_c`` is returned, because the smallest allowable pressure
     increase produces the largest pressure front and therefore the most
     protective AoR.  If nothing is applicable the smallest positive value is
-    returned with a warning attached.
+    returned with a warning attached.  A warning is also attached when only
+    the mud column applies, because it is not one of EPA's Section 3.4.1
+    methods and the choice then needs a stated basis.
     """
     ok = [r for r in results if r.applicable and r.delta_p_critical > 0]
     pool = ok or [r for r in results if r.delta_p_critical > 0]
@@ -489,6 +492,15 @@ def recommended(results: Sequence[ThresholdResult]) -> ThresholdResult:
         best.warnings = list(best.warnings) + [
             "No method was formally applicable to this pressure regime; this "
             "value is the smallest positive candidate and must be reviewed."
+        ]
+    elif all(r.method.startswith("Method 3") for r in ok):
+        best = ThresholdResult(**{**best.__dict__})
+        best.warnings = list(best.warnings) + [
+            "None of the EPA Section 3.4.1 methods applies to this site, so the "
+            "threshold rests on the static mud column alone (Texas Class I "
+            "practice, not an EPA Class VI method). It assumes every old well "
+            "stands full of mud. Record the basis, or support it with "
+            "wellbore-leakage modelling."
         ]
     return best
 

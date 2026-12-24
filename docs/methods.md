@@ -201,6 +201,9 @@ number.
 
 ### Choosing
 
+When only the mud column applies, the choice carries a warning, because it is
+not one of EPA's Section 3.4.1 methods.
+
 `compare_methods()` runs all of them; `recommended()` returns the smallest
 `dP_c` among those applicable to the site's pressure regime, because the
 smallest allowable increase gives the largest pressure front and the most
@@ -371,6 +374,11 @@ Two details that matter:
 * Images beyond several diffusion lengths contribute nothing, so they are
   pruned on `sqrt(4 eta t)`. Without pruning a large closed domain becomes a
   thousand-term sum for no gain.
+* **The finite lattice covers only the early part of a rate step.** Once the
+  nearest omitted image could be felt, the rest of the step is summed with the
+  eigenfunction (Fourier) series of the box, which is the same solution and
+  converges fast at late time (the Ewald split). A closed reservoir therefore
+  settles at its volume balance `dP = V / (phi c_t H A)` after shut-in.
 
 ---
 
@@ -424,7 +432,9 @@ transmissibility multipliers for faults, and upwinded mobile thickness.
 
 Time stepping is IMPES: an implicit sparse solve for `psi` on the total
 volume balance with rock and fluid compressibility, then an explicit,
-CFL-limited, upwind update of `V`. Timesteps land exactly on every well rate
+CFL-limited, upwind update of `V`. A step that proves longer than the CFL
+limit is rejected and both parts are solved again, so pressure and saturation
+always advance over the same interval. Timesteps land exactly on every well rate
 change. Cells that fill the whole interval spill the excess to the
 lowest-potential open neighbour, and any volume that cannot be placed is
 tracked and reported as a mass-balance error.
@@ -455,9 +465,9 @@ agreement improves with refinement. See `docs/validation.md`.
 
 ## 8. Delineation (`containment.delineate`)
 
-Fields are contoured with `contourpy` (matplotlib's contouring backend);
-nested rings are resolved by containment parity so a ring inside a ring
-becomes a hole, not a second island. Polygons come out as shapely geometry
+Fields are contoured as filled areas with `contourpy` (matplotlib's contouring
+backend), so holes stay holes and a region that runs into the edge of the grid
+is closed along that edge. Polygons come out as shapely geometry
 and go out as GeoJSON, KML or CSV vertex lists.
 
 `envelope()` takes the cell-wise maximum over a `(nt, ny, nx)` stack. That one
@@ -483,10 +493,23 @@ completeness, plugging depth, plug material, abandonment date and MIT
 results. Outcomes are `no action`, `field testing`, `corrective action` or
 `monitor`, each with its reasoning and citation attached.
 
-Two rules worth stating:
+Rules worth stating:
 
 * **Unknown is not clean.** Missing or incomplete records route a well to
   field testing, per EPA Section 4.3.1, not to "no action".
+* **Plug depths are plug tops.** A top inside the confining zone puts cement in
+  it; a top at or below the base of the zone does not. A plug that starts up to
+  300 ft above the zone may or may not reach it, so it goes to field testing
+  unless `plug_bases` gives its base. The 300 ft is this toolkit's screening
+  assumption, not a regulatory number.
+* **Only cement is credited.** Bentonite, wood, mud, mechanical plugs and
+  unrecognised materials route a well to corrective action. Even for cement,
+  its compatibility with the CO2 stream still has to be confirmed.
+* **A failed MIT outranks the well status**, so an active well with one needs
+  corrective action.
+* **Stacked zones are screened one by one.** A well is judged against the seal
+  of every injection zone whose AoR contains it, the most demanding outcome is
+  kept, and the arrival year is the earliest over those zones.
 * **Pre-1952 abandonment is suspect.** API published cement standards for oil
   and gas wells in 1952; EPA notes wells abandoned before then "may have
   inadequate plugs" (Section 4.2, citing Ide et al. 2006).
@@ -526,12 +549,15 @@ produced the AoR:
    `r_eff = sqrt(A/pi)`, `rate = d r_eff / dt`;
 3. **directional migration** along compass rays from each injector;
 4. **pressure decline**: the year no cell anywhere exceeds the AoR threshold
-   (146.93(c)(1)(ii)), and the year the maximum buildup falls within 5 % of
+   (146.93(c)(1)(ii)), and the year the maximum buildup falls to 5 % of
    its peak.
 
-**Stabilisation** requires three tests to hold and keep holding to the end of
+**Stabilisation** requires four tests to hold and keep holding to the end of
 the simulation: migration rate below 5 % of its peak, below 50 ft/yr in
-absolute terms, and footprint growth below 0.1 % of its own area per year.
+absolute terms, footprint growth below 0.1 % of its own area per year, and no
+compass direction in which the plume edge still advances faster than those
+rates (an advance of one grid cell is not counted, because the edge moves in
+whole cells). The fourth catches a plume that slides up-dip at constant area.
 The third test matters: 0.5 %/yr sounds small but compounds to +170 % over
 200 years, and a plume creeping up-dip over a sparsely sampled tail will
 otherwise be declared stable on the strength of a small ft/yr number.

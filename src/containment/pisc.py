@@ -43,7 +43,8 @@ CURVE_NOTES: list[tuple[str, str]] = [
      "How fast the plume edge is moving outward, as the yearly change in its "
      "effective radius (the radius of a circle with the plume's area). The "
      "plume counts as stabilised once this stays below 5% of its peak and below "
-     "50 ft/yr, and the area grows less than 0.1% a year, to the end of the run."),
+     "50 ft/yr, the area grows less than 0.1% a year, and the edge has stopped "
+     "advancing in every compass direction, to the end of the run."),
     ("Pressure decline",
      "The largest pressure buildup anywhere in the model, against the AoR "
      "threshold (dashed red line). Once it falls below the threshold for good, "
@@ -100,7 +101,7 @@ class PISCResult:
                            area_growth_per_year: float = 0.001) -> float:
         """First year (from start of injection) at which the plume is stable.
 
-        Three tests, all of which must hold and keep holding to the end of the
+        Four tests, all of which must hold and keep holding to the end of the
         simulation:
 
         * the effective-radius migration rate has fallen below
@@ -111,20 +112,27 @@ class PISCResult:
         * the footprint is growing by less than ``area_growth_per_year`` of
           its own area per year (default 0.1 %/yr, which still compounds to
           roughly +22 % over a 200-year horizon; anything looser is not
-          stability on the timescales PISC deals with).
+          stability on the timescales PISC deals with);
+        * where the directional analysis is available, the plume edge is not
+          still advancing in any direction (:meth:`_still_advancing`). A plume
+          that slides up-dip without changing its area passes the first three.
 
         The third test is what stops a plume that is creeping outward over a
         long, sparsely sampled tail from being declared stable on the strength
         of a small ft/yr number.
         """
         peak = self.peak_migration_rate()
-        if not np.isfinite(peak) or peak <= 0:
+        limit = 0.0          # area never grew: any resolved advance is movement
+        if np.isfinite(peak) and peak > 0:
+            limit = min(rate_fraction * peak, absolute_rate)
+        advancing = self._still_advancing(limit)
+        if (not np.isfinite(peak) or peak <= 0) and not advancing.any():
             return float(self.times_years[0])
         with np.errstate(divide="ignore", invalid="ignore"):
             frac_growth = self.area_expansion_rate / np.maximum(self.plume_area_m2, 1e-9)
-        ok = ((self.migration_rate <= rate_fraction * peak)
-              & (self.migration_rate <= absolute_rate)
+        ok = ((self.migration_rate <= limit)
               & (~np.isfinite(frac_growth) | (frac_growth <= area_growth_per_year))
+              & ~advancing
               & self.post_injection_mask())
         # require it to hold for the remainder of the simulation
         idx = None
@@ -133,6 +141,37 @@ class PISCResult:
                 idx = i
                 break
         return float(self.times_years[idx]) if idx is not None else float("nan")
+
+    def _still_advancing(self, limit: float) -> np.ndarray:
+        """For each time: does the plume edge later advance faster than ``limit``?
+
+        ``limit`` is in m/yr. The reach along a compass direction moves in whole
+        grid cells, so an advance of one cell is not counted as movement: the
+        edge must gain more than one cell beyond what ``limit`` allows between
+        that time and any later one. Close to the end of the run too little time
+        is left to see such a gain, so an edge that was moving after injection
+        ended and has not stopped dead is still taken to be moving.
+        """
+        t = np.asarray(self.times_years, float)
+        moving = np.zeros(t.size, dtype=bool)
+        post = self.post_injection_mask()
+        for per_az in self.directional.values():
+            for d in per_az.values():
+                if "cell_ft" not in d:
+                    continue
+                reach = U.length(np.asarray(d["reach_ft"], float), "ft")
+                cell = U.length(np.asarray(d["cell_ft"], float), "ft")
+                was_moving = False
+                for i in range(t.size):
+                    later, left = reach[i + 1:], t[i + 1:] - t[i]
+                    gain = later - reach[i] - np.maximum(cell[i + 1:], cell[i])
+                    now = bool(np.any(gain > limit * left + 1e-6))
+                    unresolved = limit * (t[-1] - t[i]) < cell[i]
+                    if not now and was_moving and unresolved:
+                        now = i == t.size - 1 or bool(np.any(later > reach[i] + 1e-6))
+                    moving[i] |= now
+                    was_moving = now and bool(post[i])
+        return moving
 
     def pressure_below_threshold_year(self) -> float:
         """First year at which no cell anywhere exceeds the AoR threshold.
@@ -148,11 +187,10 @@ class PISCResult:
         return float("nan")
 
     def pressure_recovery_year(self, tolerance_fraction: float = 0.05) -> float:
-        """First year the maximum buildup falls within ``tolerance`` of the peak-free state.
+        """First year the maximum buildup falls to ``tolerance_fraction`` of its peak.
 
-        Expressed as a fraction of the peak buildup, so 0.05 means "back to
-        within 5 % of pre-injection pressure", the phrasing used in most PISC
-        plans.
+        This is a fraction of the peak **buildup**, not of the pre-injection
+        pressure: 0.05 means that 95 % of the buildup has gone.
         """
         peak = float(np.nanmax(self.max_dp))
         if peak <= 0:
@@ -385,6 +423,10 @@ def directional_migration(times: np.ndarray, plume_fields: np.ndarray,
     times = np.asarray(times, float)
     t_yr = U.time_out(times, "yr")
     X, Y = np.meshgrid(np.asarray(x, float), np.asarray(y, float))
+    # size of each cell, so a one-cell jump of the edge can be told from movement
+    gx = np.abs(np.gradient(np.asarray(x, float))) if len(x) > 1 else np.zeros(len(x))
+    gy = np.abs(np.gradient(np.asarray(y, float))) if len(y) > 1 else np.zeros(len(y))
+    GX, GY = np.meshgrid(gx, gy)
     out: dict = {}
 
     for (ox, oy) in origins:
@@ -396,15 +438,21 @@ def directional_migration(times: np.ndarray, plume_fields: np.ndarray,
             az = 360.0 * k / azimuths
             d = np.abs(((AZ - az + 180.0) % 360.0) - 180.0)
             sector = d <= half
-            reach = np.array([
-                float(R[sector & (plume_fields[i] > plume_level)].max())
-                if np.any(sector & (plume_fields[i] > plume_level)) else 0.0
-                for i in range(len(times))])
+            reach, cell = np.zeros(len(times)), np.zeros(len(times))
+            for i in range(len(times)):
+                hit = sector & (plume_fields[i] >= plume_level)
+                if hit.any():
+                    far = int(np.argmax(np.where(hit, R, -1.0)))
+                    reach[i], cell[i] = R.flat[far], (
+                        # the cell measured along the line from the well to it
+                        (GX.flat[far] * abs(X.flat[far] - ox) + GY.flat[far] * abs(Y.flat[far] - oy))
+                        / max(R.flat[far], 1e-9))
             dt = np.diff(t_yr)
             dt[dt == 0] = np.nan
             rate = np.concatenate([[np.nan], np.diff(reach) / dt])
             per_az[round(az, 1)] = {
                 "reach_ft": U.length_out(reach, "ft"),
+                "cell_ft": U.length_out(cell, "ft"),
                 "rate_ft_per_yr": U.length_out(rate, "ft"),
                 "final_reach_ft": U.length_out(float(reach[-1]), "ft"),
                 "peak_rate_ft_per_yr": U.length_out(
@@ -486,7 +534,11 @@ def alternative_timeframe_checklist(result: PISCResult, *,
                                     reference_label: str = "lowermost USDW",
                                     sensitivity_analysis_done: bool = False,
                                     model_calibrated: bool = False,
-                                    qa_plan: bool = False) -> list[dict]:
+                                    qa_plan: bool = False,
+                                    test_protocols_confirmed: bool = False,
+                                    model_tailored_to_site: bool = False,
+                                    conservative_values_disclosed: bool = False
+                                    ) -> list[dict]:
     """Populate the 40 CFR 146.93(c) demonstration checklist.
 
     Items the toolkit can answer from the model are filled in with the
@@ -509,7 +561,10 @@ def alternative_timeframe_checklist(result: PISCResult, *,
         "ii": (np.isfinite(dp_year),
                (f"pressure everywhere falls below the AoR threshold at year "
                 f"{dp_year:,.0f} ({dp_year - end:,.0f} yr post-injection); "
-                f"within 5 % of pre-injection at year {rec_year:,.0f}"
+                + (f"the maximum buildup is within 5 % of its peak from year {rec_year:,.0f}"
+                   if np.isfinite(rec_year) else
+                   "the maximum buildup does not fall to 5 % of its peak within the "
+                   "simulated horizon")
                 if np.isfinite(dp_year) else
                 "pressure does not fall below the AoR threshold within the "
                 "simulated horizon")),
@@ -548,13 +603,21 @@ def alternative_timeframe_checklist(result: PISCResult, *,
         })
 
     c2_state = {
-        "i": (True, "all calculations are scripted and reproducible from the "
-                    "input file recorded with this run"),
-        "ii": (True, "methods and citations are recorded per calculation"),
-        "iii": (True, "model inputs are site-specific; see the input record"),
+        "i": (qa_plan, "calculations are scripted and reproducible from the input "
+                       "file recorded with this run; showing that they meet the "
+                       "established QA standards needs the project's QA plan"),
+        "ii": (test_protocols_confirmed,
+               "methods and citations are recorded per calculation; confirm that "
+               "EPA-certified test protocols were used where available"),
+        "iii": (model_tailored_to_site,
+                "confirm that the inputs are site-specific and that the model "
+                "suits the composition of the CO2 stream (this toolkit models "
+                "pure CO2)"),
         "iv": (model_calibrated, "model calibration against site monitoring data"),
-        "v": (True, "estimated values are flagged in the input record; run the "
-                    "uncertainty module to bound them"),
+        "v": (conservative_values_disclosed,
+              "list the estimated values, show that they are reasonably "
+              "conservative and disclose them to the Director; the uncertainty "
+              "module can bound them"),
         "vi": (sensitivity_analysis_done,
                "run containment.uncertainty for tornado and Monte Carlo results"),
         "vii": (qa_plan, "requires an approved QASP"),

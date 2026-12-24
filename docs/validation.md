@@ -234,7 +234,8 @@ there to be read, not skipped.
 Every branch of EPA Figure 4-3 has a test: shallow well, good modern plug,
 missing records, no plug across the confining zone, mechanical plug,
 pre-1952 abandonment, failed MIT, active well. Plus point-in-polygon
-screening, missing-depth warning, arrival-time ordering (a near well must be
+screening, plugs that start above or below the confining zone, non-cement
+materials, open holes, every seal of a stacked project, missing-depth warning, arrival-time ordering (a near well must be
 reached before a far one), phase assignment, and identification of wells newly
 inside a reevaluated AoR. The Texas well-history screen (Johnston & Knape
 1986) has tests for the post-1967 priority step (action unchanged), the 99 W

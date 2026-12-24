@@ -82,12 +82,9 @@ def cmd_run(args) -> int:
     out = args.output
     if out:
         os.makedirs(out, exist_ok=True)
-        crs = None
-        if proj.crs:
-            crs = exporters.LocalCRS(
-                epsg=proj.crs.get("epsg"),
-                origin_lon=proj.crs.get("origin_lon"),
-                origin_lat=proj.crs.get("origin_lat"))
+        # the project's own frame, offsets included: without them every polygon
+        # lands far from the site
+        crs = workflow.project_crs(proj)
         stem = os.path.splitext(os.path.basename(args.project))[0]
         exporters.write_polygons(res.aor, os.path.join(out, f"{stem}_aor.geojson"), crs)
         exporters.write_polygons(res.aor, os.path.join(out, f"{stem}_aor.kml"), crs)

@@ -29,6 +29,8 @@ PENETRATION_COLUMNS: list[tuple[str, str, str]] = [
                            "Also sets the Texas history note (1967 RRC Rule 14, 1919)."),
     ("plug_depths", "no", "Cement plug tops, separated by semicolons, "
                           "e.g. 420;5750;6300."),
+    ("plug_bases", "no", "Plug bases, in the same order as plug_depths. Needed to "
+                         "credit a plug that starts above the confining zone."),
     ("plug_material", "no", "cement, mud, unknown, ..."),
     ("cased", "no", "yes or no. An uncased hole gets a closure note "
                   "(Gulf Coast closes, hard West Texas rock stays open)."),

@@ -563,12 +563,15 @@ class VESolver:
                 if np.any(draining):
                     dt_cfl = min(dt_cfl, 0.5 * float(np.min(vco2[draining] / outflow[draining])))
             dt_cfl = float(max(dt_cfl, U.time(1.0, "hour")))
-            if dt_cfl < dt:
-                # the transport step is the binding constraint: shorten this
-                # step (the implicit pressure solve stays valid, it is simply
-                # evaluated over a shorter interval) and remember the limit
-                dt = dt_cfl
-            dt_next = min(dt_cfl * 1.25, dt_max)
+            if dt > 1.1 * dt_cfl:
+                # the transport step is the binding constraint. The pressure
+                # just solved belongs to the longer step, so it cannot be kept
+                # with a shorter one: reject the step and solve again. (Within
+                # 10 % of the limit the step is taken as solved; the CFL number
+                # leaves far more room than that.)
+                dt_next = dt_cfl
+                continue
+            dt_next = min(dt_cfl, dt_max)
 
             vco2 = vco2 + dt * net
             injected_step = 0.0

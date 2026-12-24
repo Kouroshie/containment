@@ -22,8 +22,9 @@ What this module adds beyond a point-in-polygon query:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -37,6 +38,11 @@ API_CEMENT_STANDARD_YEAR = 1952
 # as set across it: depth records are rounded and log/driller depths differ
 # by a few feet. 1 m (about 3.3 ft); depths are model metres.
 PLUG_DEPTH_TOLERANCE = 1.0
+# Records usually give plug tops only. A plug whose top is up to this far above
+# the confining zone may reach down into it, so the well is sent to field
+# testing (confirm the plug base) rather than cleared or condemned. 300 ft is
+# this toolkit's screening assumption, not a regulatory number.
+PLUG_REACH_UNKNOWN_BASE = U.length(300.0, "ft")
 # Texas well-history rules from Johnston & Knape (1986), Texas Water Commission
 # LP 86-06, "Pressure effects of the static mud column in abandoned wells".
 # They add context and adjust field-testing priority; they never clear a well,
@@ -52,6 +58,26 @@ CO2_INCOMPATIBLE_PLUGS = {
     "mechanical", "bridge plug", "cast iron bridge plug", "cibp",
     "mud", "drilling mud", "none", "unknown",
 }
+_CEMENT_WORDS = re.compile(r"\b(cement\w*|portland|pozzolan\w*|class [a-h])\b")
+_NO_MUD = re.compile(r"\b(?:no|non|without)[\s-]+(?:drilling\s+)?mud\b|\bmud[\s-]*free\b")
+_NO_CEMENT = re.compile(r"\b(?:no|not|non|without|lacks?|missing)\b[^,;.()]*"
+                        r"\b(?:cement\w*|portland|pozzolan\w*|class [a-h])\b"
+                        r"|\bcement[\s-]*(?:free|less|absent|missing)\b|\buncemented\b"
+                        r"|\bcement\w*\b[^,;.()]*\b(?:not|never|none|no|absent|missing|unknown)\b")
+
+
+def is_cement_plug(material: str | None) -> bool:
+    """True only when the record positively says cement and nothing worse.
+
+    Anything that is not recognised as cement (bentonite, wood, gravel, a
+    blank) is not credited. Words are matched whole, and "no mud" does not
+    count as mud.
+    """
+    mat = _NO_MUD.sub(" ", (material or "unknown").strip().lower())
+    if _NO_CEMENT.search(mat):
+        return False
+    bad = any(re.search(rf"\b{re.escape(b)}s?\b", mat) for b in CO2_INCOMPATIBLE_PLUGS)
+    return bool(_CEMENT_WORDS.search(mat)) and not bad
 
 
 @dataclass
@@ -91,6 +117,8 @@ class ArtificialPenetration:
     arrival_year_pressure: float = float("nan")
     distance_to_nearest_injector: float = float("nan")
     history_note: str = ""
+    # last on purpose: older callers pass the fields above by position
+    plug_bases: tuple[float, ...] = ()      # m, plug bases, same order as plug_depths
 
     def as_row(self) -> dict:
         return {
@@ -134,9 +162,18 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         requires field tests before the well can be cleared;
     ``corrective action``
         records positively show inadequate plugging, an unplugged hole, a
-        failed MIT, or plug material that will not survive contact with CO2;
+        failed MIT (whatever the well's status), or plug material that is not
+        cement or will not survive contact with CO2;
     ``monitor``
         an active well under the operator's control, tracked but not plugged.
+        A status of ``open`` or ``open (not plugged)`` (drilled, not plugged)
+        is read this way; ``open hole`` is not.
+
+    Plug depths are plug **tops**. A top inside the confining zone puts cement
+    in it; a top at or below its base does not. A top above it says nothing
+    about where the plug ends, so unless ``plug_bases`` gives the base, a plug
+    that starts within :data:`PLUG_REACH_UNKNOWN_BASE` above the zone goes to
+    field testing.
 
     Depths are metres below the same datum as the AoR model.
     """
@@ -163,8 +200,16 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         w.priority = 1
         return w
 
-    if (w.status.lower() in ("active", "producing", "injecting", "shut-in", "shut in")
-            or w.status.lower().startswith("open")):
+    if w.mit_passed is False:
+        w.action = "corrective action"
+        w.action_reason = "a mechanical integrity test on record failed and the leak was not shown to be repaired"
+        w.priority = 5
+        return w
+
+    status = " ".join(w.status.lower().replace("-", " ").split())
+    open_hole = "open hole" in status or "openhole" in status
+    if (status in ("active", "producing", "injecting", "shut in")
+            or (status.startswith("open") and not open_hole)):
         w.action = "monitor"
         w.action_reason = (
             "active or shut-in well penetrating the confining zone; confirm "
@@ -173,9 +218,11 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         w.priority = 2
         return w
 
-    if w.mit_passed is False:
+    if open_hole and not w.plug_depths:
         w.action = "corrective action"
-        w.action_reason = "a mechanical integrity test on record failed and the leak was not shown to be repaired"
+        w.action_reason = (
+            "recorded as an open hole with no cement plug: an open conduit "
+            "through the confining zone")
         w.priority = 5
         return w
 
@@ -194,10 +241,8 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         w.priority = 5
         return w
 
-    plugs = np.asarray(w.plug_depths, float)
-    across_confining = np.any((plugs >= confining_zone_top - PLUG_DEPTH_TOLERANCE)
-                              & (plugs <= confining_zone_base + PLUG_DEPTH_TOLERANCE))
-    if not across_confining:
+    place = _plug_placement(w, confining_zone_top, confining_zone_base)
+    if place == "none":
         w.action = "corrective action"
         w.action_reason = (
             "no cement plug at a depth corresponding to the primary confining "
@@ -206,15 +251,26 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         w.priority = 5
         return w
 
-    mat = (w.plug_material or "unknown").strip().lower()
-    if any(bad in mat for bad in CO2_INCOMPATIBLE_PLUGS):
+    if not is_cement_plug(w.plug_material):
         w.action = "corrective action"
         w.action_reason = (
-            f"plug material recorded as {w.plug_material!r}; mechanical plugs "
-            "and unknown materials are not adequate for long-term CO2 "
-            "isolation [EPA Section 4.3.1, citing Randhol et al. 2007], and "
-            "40 CFR 146.84(d) requires CO2-compatible materials")
+            f"plug material recorded as {w.plug_material!r}, not positively as "
+            "cement; mechanical plugs, non-cement and unknown materials are not "
+            "adequate for long-term CO2 isolation [EPA Section 4.3.1, citing "
+            "Randhol et al. 2007], and 40 CFR 146.84(d) requires "
+            "CO2-compatible materials")
         w.priority = 5
+        return w
+
+    if place == "unclear":
+        w.action = "field testing"
+        w.action_reason = (
+            "a cement plug is on record, but its depths do not show whether it "
+            "reaches the confining zone (it starts just above the zone with no "
+            "base on record, or its top and base do not agree); "
+            "confirm the plug base (plug_bases) from the plugging record or by "
+            "tagging it")
+        w.priority = 4
         return w
 
     yr = w.year_abandoned or w.year_drilled
@@ -226,7 +282,7 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
         w.priority = 4
         return w
 
-    if w.cased is False:
+    if w.cased is False or open_hole:
         w.action = "field testing"
         w.action_reason = (
             "open-hole abandonment; EPA notes open holes are susceptible to "
@@ -236,10 +292,33 @@ def evaluate_well(w: ArtificialPenetration, confining_zone_top: float,
 
     w.action = "no action"
     w.action_reason = (
-        "records show a CO2-compatible cement plug across the primary "
-        "confining zone, post-1952 abandonment, and no adverse test results")
+        "records show a cement plug in the primary confining zone, post-1952 "
+        "abandonment, and no adverse test results; confirm that the cement is "
+        "compatible with the CO2 stream [40 CFR 146.84(d)]")
     w.priority = 1
     return w
+
+
+def _plug_placement(w: ArtificialPenetration, top: float, base: float) -> str:
+    """Is there a plug in the confining zone: ``"in"``, ``"unclear"`` or ``"none"``."""
+    tol = PLUG_DEPTH_TOLERANCE
+    bases = (w.plug_bases if len(w.plug_bases) == len(w.plug_depths)
+             else (float("nan"),) * len(w.plug_depths))
+    unclear = False
+    for t, b in zip(w.plug_depths, bases, strict=True):
+        if not np.isfinite(t) or b <= t:
+            unclear = True                          # not a usable depth record
+            continue
+        if t >= base - tol:
+            continue                                # starts below the zone
+        if np.isfinite(b):
+            if b > top + tol:
+                return "in"
+        elif t >= top - tol:
+            return "in"
+        elif t >= top - PLUG_REACH_UNKNOWN_BASE:
+            unclear = True
+    return "unclear" if unclear else "none"
 
 
 # ==========================================================================
@@ -409,7 +488,7 @@ def screen(wells: Iterable[ArtificialPenetration], aor_result,
 
     for w in wells:
         w.in_aor = bool(geom is not None and not geom.is_empty
-                        and geom.contains(Point(w.x, w.y)))
+                        and geom.covers(Point(w.x, w.y)))
         if injectors:
             w.distance_to_nearest_injector = float(min(
                 np.hypot(w.x - ix, w.y - iy) for ix, iy in injectors))
@@ -432,6 +511,58 @@ def screen(wells: Iterable[ArtificialPenetration], aor_result,
         aor_area_acres=getattr(aor_result, "area_acres", float("nan")),
         warnings=warnings,
     )
+
+
+_ACTION_RANK = {"no action": 0, "track": 1, "monitor": 2, "field testing": 3,
+                "corrective action": 4}
+
+
+def screen_zones(wells: Iterable[ArtificialPenetration], aor_result, zones: Sequence[dict],
+                 injectors: Sequence[tuple[float, float]] = ()) -> CorrectiveActionPlan:
+    """Screen wells against the seal of every injection zone that can reach them.
+
+    Each entry of ``zones`` describes one injection zone: ``name``, ``aor`` (its
+    own AoR), ``seal_top`` and ``seal_base`` (m), and for the arrival times
+    ``x``, ``y``, ``times``, ``plume_fields``, ``plume_level``, ``dp_fields``
+    and ``threshold_pressure``. A well inside a zone's AoR must isolate that
+    zone, so it is judged against that zone's own confining zone. The most
+    demanding outcome is kept, with the zone named in the reason, and the
+    arrival years are the earliest over those zones.
+    [40 CFR 146.84(c)(2)-(3) and (d)]
+    """
+    from shapely.geometry import Point
+
+    wells = list(wells)
+    zones = list(zones)
+    seal = min(zones, key=lambda z: z["seal_top"])
+    plan = screen(wells, aor_result, seal["seal_top"], seal["seal_base"], injectors)
+    several = len(zones) > 1
+
+    for w in plan.inside:
+        reached = [z for z in zones if z["aor"].covers(Point(w.x, w.y))] or zones
+        trials = []
+        for z in reached:
+            t = replace(w)
+            evaluate_well(t, z["seal_top"], z["seal_base"])
+            texas_history_screen(t, z["seal_top"])
+            sub = CorrectiveActionPlan([t], z["seal_top"], z["seal_base"])
+            arrival_times(sub, z["x"], z["y"], z["times"],
+                          plume_fields=z["plume_fields"], plume_level=z["plume_level"],
+                          dp_fields=z["dp_fields"],
+                          threshold_pressure=z["threshold_pressure"])
+            trials.append((z, t))
+        zone, worst = max(trials, key=lambda p: (_ACTION_RANK.get(p[1].action, 0),
+                                                 p[1].priority))
+        w.action, w.priority = worst.action, worst.priority
+        w.history_note = worst.history_note
+        w.action_reason = (f"[{zone['name']}] " if several else "") + worst.action_reason
+        reach = [t.penetrates_confining_zone for _z, t in trials]
+        w.penetrates_confining_zone = (True if True in reach else
+                                       None if None in reach else False)
+        for name in ("arrival_year_plume", "arrival_year_pressure"):
+            seen = [v for v in (getattr(t, name) for _z, t in trials) if np.isfinite(v)]
+            setattr(w, name, min(seen) if seen else float("nan"))
+    return plan
 
 
 # ==========================================================================
@@ -540,6 +671,10 @@ def load_wells_csv(path: str, *, x_col="x", y_col="y", name_col="name",
                 w.plug_depths = tuple(
                     float(p) * scale for p in row["plug_depths"].replace(",", ";").split(";")
                     if p.strip())
+            if row.get("plug_bases"):
+                w.plug_bases = tuple(
+                    float(p) * scale for p in row["plug_bases"].replace(",", ";").split(";")
+                    if p.strip())
             for f in ("cased", "records_complete", "mit_passed"):
                 v = (row.get(f) or "").lower()
                 if v in ("true", "yes", "y", "1"):
@@ -552,6 +687,7 @@ def load_wells_csv(path: str, *, x_col="x", y_col="y", name_col="name",
 
 __all__ = [
     "ArtificialPenetration", "CorrectiveActionPlan", "evaluate_well", "screen",
+    "screen_zones", "is_cement_plug",
     "arrival_times", "newly_included", "load_wells_csv", "texas_history_screen",
     "API_CEMENT_STANDARD_YEAR",
 ]

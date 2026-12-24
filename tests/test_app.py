@@ -171,6 +171,38 @@ def test_a_result_from_an_older_version_still_renders():
     assert not at.exception, [e.value for e in at.exception]
 
 
+def test_map_files_keep_the_project_offsets_by_default(monkeypatch):
+    """The export page used to drop the offsets, so the AoR landed far from the site."""
+    from containment import workflow
+    from containment.io import exporters
+
+    seen = []
+    real = exporters.to_geojson
+
+    def spy(aor, crs=None, *a, **k):
+        seen.append(crs)
+        return real(aor, crs, *a, **k)
+
+    monkeypatch.setattr(exporters, "to_geojson", spy)
+    at = _run(_at())
+    want = workflow.project_crs(at.session_state["result"].project)
+    assert want is not None and (want.x_offset or want.y_offset or want.origin_lon)
+    _go(at, "export")
+    assert seen[-1] is not None and seen[-1].describe() == want.describe()
+    at.checkbox[0].set_value(True).run()              # choosing EPSG keeps them too
+    assert not at.exception, [e.value for e in at.exception]
+    boxes = {n.label: n.value for n in at.number_input}
+    assert boxes["x offset (easting of the model origin)"] == pytest.approx(want.x_offset or 0.0)
+    assert seen[-1].x_offset == pytest.approx(want.x_offset or 0.0)
+    next(n for n in at.number_input if n.label == "EPSG").set_value(999999).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("cannot be used" in x.value for x in at.error)
+    pick = next(r for r in at.radio if r.label == "transform")
+    pick.set_value(pick.options[-1]).run()            # local coordinates stay available
+    assert not at.exception, [e.value for e in at.exception]
+    assert seen[-1] is None
+
+
 class _Upload:
     """Stands in for Streamlit's UploadedFile."""
 

@@ -510,10 +510,7 @@ def run_zone(p: Project, *, penetrations: list | None = None,
         # rebuild the fields on the grid the delineation settled on so the
         # PISC and corrective-action steps see the same numbers
         reach = U.length(aor_prelim.metadata["evaluation_half_width_mi"], "mi")
-        xs = [w.x for w in p.wells] or [0.0]
-        ys = [w.y for w in p.wells] or [0.0]
-        x = np.linspace(min(xs) - reach, max(xs) + reach, p.grid_nx)
-        y = np.linspace(min(ys) - reach, max(ys) + reach, p.grid_ny)
+        x, y = delineate.evaluation_axes(model, wells, reach, p.grid_nx, p.grid_ny)
         dp_fields, _ = model.pressure_grid(x, y, times, wells)
         X, Y = np.meshgrid(x, y)
         plume_fields = np.zeros((len(times), len(y), len(x)))
@@ -567,16 +564,13 @@ def run_zone(p: Project, *, penetrations: list | None = None,
             p.penetrations_csv, unit=p.penetrations_unit, crs=project_crs(p))
     if penetrations:
         say("screening artificial penetrations")
-        cz_top = (p.confining_zone.top_depth if np.isfinite(p.confining_zone.top_depth)
-                  else p.injection_zone.top_depth - U.length(100, "ft"))
-        cz_base = (p.confining_zone.base_depth if np.isfinite(p.confining_zone.base_depth)
-                   else p.injection_zone.top_depth)
-        ca = corrective.screen(
-            penetrations, aor, cz_top, cz_base,
+        ca = corrective.screen_zones(
+            penetrations, aor,
+            [_screening_zone(label or p.injection_zone.name or "injection zone",
+                             p.injection_zone, p.confining_zone, aor.aor,
+                             x, y, times, plume_fields, plume_level, dp_fields,
+                             th.delta_p_critical)],
             injectors=[(w.x, w.y) for w in p.wells if w.kind == "injector"])
-        ca = corrective.arrival_times(
-            ca, x, y, times, plume_fields=plume_fields, plume_level=plume_level,
-            dp_fields=dp_fields, threshold_pressure=th.delta_p_critical)
         warnings.extend(ca.warnings)
 
     if p.engine == "ve":
@@ -603,6 +597,46 @@ def run_zone(p: Project, *, penetrations: list | None = None,
         ve=ve_result, analytical_checks=checks, warnings=warnings,
         well_pressure=well_rows,
     )
+
+
+# ==========================================================================
+def _screening_zone(name, zone, seal, aor, x, y, times, plume_fields,
+                    plume_level, dp_fields, threshold_pressure) -> dict:
+    """What :func:`containment.corrective.screen_zones` needs for one zone.
+
+    Without seal depths the 100 ft directly above the zone stands in.
+    """
+    return {
+        "name": name, "aor": aor,
+        "seal_top": (seal.top_depth if np.isfinite(seal.top_depth)
+                     else zone.top_depth - U.length(100, "ft")),
+        "seal_base": (seal.base_depth if np.isfinite(seal.base_depth)
+                      else zone.top_depth),
+        "x": x, "y": y, "times": times, "plume_fields": plume_fields,
+        "plume_level": plume_level, "dp_fields": dp_fields,
+        "threshold_pressure": threshold_pressure}
+
+
+def screen_wells(p: Project, res, penetrations) -> corrective.CorrectiveActionPlan:
+    """Screen a well list against a finished run, zone by zone.
+
+    Used by the run itself for a stacked project and by the app for an
+    uploaded list, so both give a well the same answer.
+    """
+    level = p.plume_cutoff if p.engine == "ve" else 0.5
+    if getattr(res, "zones", None):          # absent on a result from an older version
+        parts = [_screening_zone(zr.name, zr.zone, seal, zr.aor.aor, zr.x, zr.y,
+                                 zr.times, zr.plume_fields, zr.plume_level,
+                                 zr.dp_fields, zr.threshold.delta_p_critical)
+                 for zr, seal in zip(res.zones, p.seals, strict=True)]
+    else:
+        parts = [_screening_zone(p.injection_zone.name or "injection zone",
+                                 p.injection_zone, p.confining_zone, res.aor.aor,
+                                 res.x, res.y, res.times, res.plume_fields, level,
+                                 res.dp_fields, res.selected_threshold.delta_p_critical)]
+    return corrective.screen_zones(
+        penetrations, res.aor, parts,
+        injectors=[(w.x, w.y) for w in p.wells if w.kind == "injector"])
 
 
 # ==========================================================================
@@ -942,10 +976,11 @@ def _run_stacked(p: Project, marks: np.ndarray, *, penetrations=None,
     base = zone_runs[lead]
     if len(per_zone) > 1:
         warnings.append(
-            f"pressure and plume fields, PISC timing and corrective-action "
-            f"arrival times are reported from {per_zone[lead].name}, the zone "
-            f"with the largest AoR. Per-zone numbers are in the zone table; a "
-            f"penetration's arrival time in another zone may be earlier.")
+            f"pressure and plume fields and PISC timing are reported from "
+            f"{per_zone[lead].name}, the zone with the largest AoR. Per-zone "
+            f"numbers are in the zone table. Each penetration is screened "
+            f"against the seal of every zone whose AoR contains it, and its "
+            f"arrival time is the earliest over those zones.")
 
     # PISC: the site cannot be released until every zone has stabilised.
     pisc_res, pisc_zone = base.pisc, per_zone[lead].name
@@ -963,34 +998,14 @@ def _run_stacked(p: Project, marks: np.ndarray, *, penetrations=None,
             f"zone that does not stabilise in the model leaves PISC not "
             f"demonstrated.")
 
-    ca = None
     if penetrations is None and p.penetrations_csv:
         penetrations = corrective.load_wells_csv(
             p.penetrations_csv, unit=p.penetrations_unit, crs=project_crs(p))
-    if penetrations:
-        say("screening artificial penetrations")
-        shallowest = min(zones, key=lambda z: (z.top_depth if np.isfinite(z.top_depth)
-                                               else np.inf))
-        seal = seals[zones.index(shallowest)]
-        cz_top = (seal.top_depth if np.isfinite(seal.top_depth)
-                  else shallowest.top_depth - U.length(100, "ft"))
-        cz_base = (seal.base_depth if np.isfinite(seal.base_depth)
-                   else shallowest.top_depth)
-        ca = corrective.screen(
-            penetrations, combined, cz_top, cz_base,
-            injectors=[(w.x, w.y) for w in p.wells if w.kind == "injector"])
-        ca = corrective.arrival_times(
-            ca, base.x, base.y, base.times, plume_fields=base.plume_fields,
-            plume_level=(p.plume_cutoff if p.engine == "ve" else 0.5),
-            dp_fields=base.dp_fields,
-            threshold_pressure=base.selected_threshold.delta_p_critical)
-        warnings.extend(ca.warnings)
-
-    return ProjectResult(
+    result = ProjectResult(
         project=p, fluid=base.fluid, thresholds=base.thresholds,
         selected_threshold=base.selected_threshold, aor=combined,
         x=base.x, y=base.y, times=base.times, dp_fields=base.dp_fields,
-        plume_fields=base.plume_fields, pisc=pisc_res, corrective=ca,
+        plume_fields=base.plume_fields, pisc=pisc_res, corrective=None,
         ve=base.ve, analytical_checks=base.analytical_checks,
         warnings=list(dict.fromkeys(warnings)),
         zones=per_zone, series=series,
@@ -998,6 +1013,11 @@ def _run_stacked(p: Project, marks: np.ndarray, *, penetrations=None,
         # highest any zone's run demanded of it.
         well_pressure=_worst_well_pressure(zone_runs),
     )
+    if penetrations:
+        say("screening artificial penetrations")
+        result.corrective = screen_wells(p, result, penetrations)
+        result.warnings = list(dict.fromkeys(result.warnings + result.corrective.warnings))
+    return result
 
 
 def _worst_well_pressure(runs) -> list:

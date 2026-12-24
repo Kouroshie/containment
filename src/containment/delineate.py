@@ -46,81 +46,40 @@ def _require_shapely():
 # ==========================================================================
 # contouring
 # ==========================================================================
-def _contour_lines(x: np.ndarray, y: np.ndarray, z: np.ndarray, level: float):
-    """Closed contour polylines of ``z`` at ``level``.  Returns list of arrays."""
-    try:
-        from contourpy import contour_generator
-
-        cg = contour_generator(x=x, y=y, z=z, line_type="SeparateCode")
-        lines, _codes = cg.lines(level)
-        return [np.asarray(seg) for seg in lines if len(seg) >= 4]
-    except Exception:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        fig = plt.figure()
-        try:
-            cs = plt.contour(x, y, z, levels=[level])
-            segs = [np.asarray(s) for s in cs.allsegs[0] if len(s) >= 4]
-        finally:
-            plt.close(fig)
-        return segs
-
-
 def field_to_polygons(x: np.ndarray, y: np.ndarray, z: np.ndarray,
                       level: float, min_area: float = 0.0):
     """Polygonise the region where ``z >= level``.
 
-    Nested contours are resolved by containment parity, so a ring inside a
-    ring becomes a hole rather than a second island.  Regions smaller than
-    ``min_area`` (m^2) are dropped -- useful for shaking off single-cell
-    numerical speckle around a wellbore.
+    The region is contoured as a filled area, so where it runs into the edge
+    of the grid it is closed along that edge. (Joining the two ends of an open
+    contour line instead would cut the region off, or lose it.) Holes stay
+    holes. Regions smaller than ``min_area`` (m^2) are dropped -- useful for
+    shaking off single-cell numerical speckle around a wellbore.
     """
     _require_shapely()
-    segs = _contour_lines(x, y, z, level)
-    rings = []
-    for s in segs:
-        if not np.allclose(s[0], s[-1]):
-            s = np.vstack([s, s[0]])
-        try:
-            p = Polygon(s)
-            if not p.is_valid:
-                p = p.buffer(0)
-            if p.is_empty:
-                continue
-            rings.append(p)
-        except Exception:
-            continue
-    if not rings:
-        # the whole field may sit above the level with no crossing contour
-        if np.nanmax(z) >= level and np.nanmin(z) >= level:
-            return MultiPolygon([Polygon([
-                (x.min(), y.min()), (x.max(), y.min()),
-                (x.max(), y.max()), (x.min(), y.max())])])
+    from contourpy import contour_generator
+
+    z = np.ma.masked_invalid(np.asarray(z, float))
+    if z.count() == 0:
         return MultiPolygon()
+    # contourpy fills lower < z; step just below the level so z == level counts
+    lower = np.nextafter(float(level), -np.inf)
+    upper = max(float(z.max()), float(level)) + max(abs(float(level)), 1.0)
+    polys, offsets = contour_generator(
+        x=np.asarray(x, float), y=np.asarray(y, float), z=z,
+        fill_type="OuterOffset").filled(lower, upper)
 
-    rings.sort(key=lambda p: p.area, reverse=True)
-    depth = []
-    for i, p in enumerate(rings):
-        d = sum(1 for j, q in enumerate(rings) if j < i and q.contains(p.representative_point()))
-        depth.append(d)
-
-    shells = [(p, i) for i, p in enumerate(rings) if depth[i] % 2 == 0]
     out = []
-    for shell, si in shells:
-        holes = [rings[j].exterior.coords for j, d in enumerate(depth)
-                 if d == depth[si] + 1 and shell.contains(rings[j].representative_point())]
-        try:
-            poly = Polygon(shell.exterior.coords, holes)
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if poly.area >= min_area and not poly.is_empty:
-                out.append(poly)
-        except Exception:
-            if shell.area >= min_area:
-                out.append(shell)
-
+    for pts, off in zip(polys, offsets, strict=True):
+        rings = [pts[a:b] for a, b in zip(off[:-1], off[1:], strict=True)]
+        rings = [r for r in rings if len(r) >= 4]
+        if not rings:
+            continue
+        poly = Polygon(rings[0], rings[1:])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if not poly.is_empty and poly.area > 0 and poly.area >= min_area:
+            out.append(poly)
     merged = unary_union(out) if out else MultiPolygon()
     return merged if not merged.is_empty else MultiPolygon()
 
@@ -406,6 +365,30 @@ def _touches_bounds(geom, x, y, tol_frac: float = 0.02) -> bool:
             or ymin <= y[0] + ty or ymax >= y[-1] - ty)
 
 
+def evaluation_axes(model, wells, reach: float, nx: int, ny: int):
+    """Grid axes ``reach`` beyond the wells, kept inside a bounded reservoir.
+
+    Outside a rectangle the image solution only mirrors the inside, so a grid
+    that went past it would count the same pressure front more than once.
+    """
+    xs = [w.x for w in wells] or [0.0]
+    ys = [w.y for w in wells] or [0.0]
+    x0, x1 = min(xs) - reach, max(xs) + reach
+    y0, y1 = min(ys) - reach, max(ys) + reach
+    b = model.boundary
+    if b.kind == "rectangle":
+        x0, x1 = max(x0, b.xmin), min(x1, b.xmax)
+        y0, y1 = max(y0, b.ymin), min(y1, b.ymax)
+    return np.linspace(x0, x1, nx), np.linspace(y0, y1, ny)
+
+
+def _covers_reservoir(model, x, y) -> bool:
+    """True when the grid already spans the whole bounded reservoir."""
+    b = model.boundary
+    return (b.kind == "rectangle" and x[0] <= b.xmin and x[-1] >= b.xmax
+            and y[0] <= b.ymin and y[-1] >= b.ymax)
+
+
 def delineate_analytical(model, wells, threshold_pressure: float,
                          times: np.ndarray,
                          padding: float = 1.6,
@@ -434,8 +417,6 @@ def delineate_analytical(model, wells, threshold_pressure: float,
              if w.kind == "injector" else 0.0 for w in wells]
     r_plume = max(radii) if radii else 0.0
 
-    xs = [w.x for w in wells] or [0.0]
-    ys = [w.y for w in wells] or [0.0]
     reach = padding * max(r_press, r_plume, model.thickness, 1.0)
 
     plume = circles_to_polygon([(w.x, w.y) for w in wells], radii)
@@ -443,11 +424,16 @@ def delineate_analytical(model, wells, threshold_pressure: float,
     press = MultiPolygon()
     x = y = None
     for _attempt in range(max_expansions):
-        x = np.linspace(min(xs) - reach, max(xs) + reach, n)
-        y = np.linspace(min(ys) - reach, max(ys) + reach, n)
+        x, y = evaluation_axes(model, wells, reach, n, n)
         _, dp_max = model.pressure_grid(x, y, times, wells)
         press = field_to_polygons(x, y, dp_max, threshold_pressure)
         if not _touches_bounds(press, x, y) and not _touches_bounds(plume, x, y):
+            break
+        if _covers_reservoir(model, x, y):
+            warnings.append(
+                "the pressure front or plume reaches the boundary of the bounded "
+                "reservoir, so that boundary shapes the AoR; confirm the "
+                "reservoir limits")
             break
         reach *= 1.8
     else:

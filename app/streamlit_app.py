@@ -493,21 +493,7 @@ def _screen_upload(project, res):
             if os.path.exists(_f):
                 os.unlink(_f)
     if wells:
-        cz_top = (project.confining_zone.top_depth
-                  if np.isfinite(project.confining_zone.top_depth)
-                  else project.injection_zone.top_depth - U.length(100, "ft"))
-        cz_base = (project.confining_zone.base_depth
-                   if np.isfinite(project.confining_zone.base_depth)
-                   else project.injection_zone.top_depth)
-        plan = corrective.screen(
-            wells, res.aor, cz_top, cz_base,
-            injectors=[(w.x, w.y) for w in project.wells if w.kind == "injector"])
-        plan = corrective.arrival_times(
-            plan, res.x, res.y, res.times,
-            plume_fields=res.plume_fields,
-            plume_level=(project.plume_cutoff if project.engine == "ve" else 0.5),
-            dp_fields=res.dp_fields,
-            threshold_pressure=res.selected_threshold.delta_p_critical)
+        plan = workflow.screen_wells(project, res, wells)
     SS["_pens_screened"] = (sig, plan, err)
     return plan, err
 
@@ -1629,22 +1615,54 @@ def page_export(project, res) -> None:
     theme.page_header("📦", "Export", "Maps, report, inputs and fields, as files.")
     theme.lead(guide.LEAD["export"])
     s = res.summary()
-    crs = None
-    with st.expander("Georeference the map files (optional)", icon=":material/public:"):
-        use_crs = st.checkbox("georeference the exports", help=H["georef"])
+    # the project's own frame, offsets included, unless another one is chosen
+    try:
+        crs = workflow.project_crs(project)
+    except ImportError as exc:
+        crs = None
+        st.error(str(exc))
+    if crs is not None:
+        st.caption("The map files are written in longitude and latitude, from the project's "
+                   "own coordinate system and offsets.")
+    own = dict(getattr(project, "crs", None) or {}) if crs is not None else {}
+    with st.expander("Georeference the map files (optional)" if crs is None else
+                     "Use another coordinate system for the map files (optional)",
+                     icon=":material/public:"):
+        use_crs = st.checkbox("georeference the exports" if crs is None else
+                              "replace the project's coordinate system", help=H["georef"])
         if use_crs:
-            kind = st.radio("transform", ["EPSG code (exact)", "origin lon/lat (approximate)"],
-                            horizontal=True)
-            if kind.startswith("EPSG"):
-                epsg = st.number_input("EPSG", value=32614, step=1, help=H["epsg"])
+            kinds = ["EPSG code (exact)", "origin lon/lat (approximate)"]
+            if crs is not None:
+                kinds.append("none (local model coordinates, in metres)")
+            kind = st.radio("transform", kinds, horizontal=True)
+            if kind.startswith("none"):
+                crs = None
+            elif kind.startswith("EPSG"):
+                epsg = st.number_input("EPSG", value=int(own.get("epsg") or 32614), step=1,
+                                       help=H["epsg"])
+                o1, o2 = st.columns(2)
+                x_off = o1.number_input("x offset (easting of the model origin)",
+                                        value=float(own.get("x_offset") or 0.0), format="%.2f",
+                                        help=H["crs_offset"])
+                y_off = o2.number_input("y offset (northing of the model origin)",
+                                        value=float(own.get("y_offset") or 0.0), format="%.2f",
+                                        help=H["crs_offset"])
                 try:
-                    crs = exporters.LocalCRS(epsg=int(epsg))
-                except ImportError as exc:
-                    st.error(str(exc))
+                    crs = exporters.LocalCRS(epsg=int(epsg), x_offset=x_off, y_offset=y_off)
+                except (ImportError, RuntimeError) as exc:      # pyproj's CRSError
+                    st.error(f"This coordinate system cannot be used, so the previous one "
+                             f"is kept: {exc}")
             else:
-                lon = st.number_input("origin longitude", value=-99.9, format="%.5f")
-                lat = st.number_input("origin latitude", value=31.97, format="%.5f")
-                crs = exporters.LocalCRS(origin_lon=lon, origin_lat=lat)
+                has = own.get("origin_lon") is not None
+                lon = st.number_input("origin longitude", format="%.5f",
+                                      value=float(own["origin_lon"]) if has else -99.9)
+                lat = st.number_input("origin latitude", format="%.5f",
+                                      value=float(own["origin_lat"]) if has else 31.97)
+                # offsets belong to the origin they were given with
+                crs = exporters.LocalCRS(
+                    origin_lon=lon, origin_lat=lat,
+                    x_offset=float(own.get("x_offset") or 0.0) if has else 0.0,
+                    y_offset=float(own.get("y_offset") or 0.0) if has else 0.0)
                 st.caption(crs.describe()["note"])
 
     c1, c2, c3 = st.columns(3)

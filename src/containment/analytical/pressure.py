@@ -153,6 +153,12 @@ class Boundary:
     order: int = 4
     max_images: int = 4000
 
+    @property
+    def lattice_order(self) -> int:
+        """Reflections actually used: ``order``, cut so that the whole lattice
+        of ``(2 order + 1)^2`` images stays within ``max_images``."""
+        return max(1, min(self.order, (int(self.max_images ** 0.5) - 1) // 2))
+
     @staticmethod
     def _images_1d(p: float, lo: float, hi: float, s_lo: float, s_hi: float,
                    order: int) -> tuple[np.ndarray, np.ndarray]:
@@ -199,8 +205,8 @@ class Boundary:
 
         sign = {"noflow": 1.0, "constant_pressure": -1.0}
         sx0, sx1, sy0, sy1 = (sign[s] for s in self.sides)
-        px, wx = self._images_1d(x, self.xmin, self.xmax, sx0, sx1, self.order)
-        py, wy = self._images_1d(y, self.ymin, self.ymax, sy0, sy1, self.order)
+        px, wx = self._images_1d(x, self.xmin, self.xmax, sx0, sx1, self.lattice_order)
+        py, wy = self._images_1d(y, self.ymin, self.ymax, sy0, sy1, self.lattice_order)
         XS, YS = np.meshgrid(px, py)
         WS = np.outer(wy, wx)
         xs, ys, ws = XS.ravel(), YS.ravel(), WS.ravel()
@@ -324,6 +330,64 @@ class AquiferModel:
         return s_a
 
     # ------------------------------------------------------------------ #
+    def _image_time(self) -> float:
+        """Longest step duration (s) the finite image lattice can represent.
+
+        The nearest image left out is about ``order`` box widths away. Up to
+        this time its ``exp(-d^2 / 4 eta t)`` is below 1e-10; later the missing
+        images matter and :meth:`_late_time` takes over.
+        """
+        b = self.boundary
+        if b.kind == "infinite":
+            return float("inf")
+        d = b.lattice_order * min(b.xmax - b.xmin, b.ymax - b.ymin)
+        return d ** 2 / (4.0 * self.diffusivity * np.log(1e10))
+
+    def _modes(self, axis: int, t_from: float):
+        """Eigenvalues, wavenumbers, phases and norms of one box direction."""
+        b = self.boundary
+        lo, hi = (b.xmin, b.xmax) if axis == 0 else (b.ymin, b.ymax)
+        s_lo, s_hi = b.sides[2 * axis], b.sides[2 * axis + 1]
+        L = hi - lo
+        n_max = int(np.ceil(L / np.pi * np.sqrt(
+            np.log(1e10) / (self.diffusivity * t_from)))) + 1
+        if s_lo == s_hi:
+            first = 0 if s_lo == "noflow" else 1
+            k = np.arange(first, n_max + 1) * np.pi / L
+        else:
+            k = (np.arange(0, n_max + 1) + 0.5) * np.pi / L
+        # cos(k u) has no gradient at the low side, sin(k u) is zero there
+        fn = np.cos if s_lo == "noflow" else np.sin
+        norm = np.where(k == 0.0, 1.0 / L, 2.0 / L)
+        return k, fn, norm, lo
+
+    def _late_time(self, x, y, wx: float, wy: float, t_from: float,
+                   t_to: float, q: float) -> np.ndarray:
+        """Buildup a bounded reservoir gains from ``t_from`` to ``t_to`` of a step.
+
+        Same solution as an endless image lattice, written as the eigenfunction
+        (Fourier) series of the box, which converges fast exactly where the
+        lattice converges slowly (the Ewald split). The constant mode of a
+        closed box is the volume balance ``q t / (phi c_t V)``.
+        """
+        kx, fx, nx, x0 = self._modes(0, t_from)
+        ky, fy, ny, y0 = self._modes(1, t_from)
+        lam = self.diffusivity * (kx[:, None] ** 2 + ky[None, :] ** 2)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            c = np.where(lam > 0.0,
+                         (np.exp(-lam * t_from) - np.exp(-lam * t_to)) / lam,
+                         t_to - t_from)
+        c = c * np.outer(nx * fx(kx * (wx - x0)), ny * fy(ky * (wy - y0)))
+        X, Y = np.broadcast_arrays(x, y)
+        xf, yf = X.ravel(), Y.ravel()
+        out = np.empty(xf.size)
+        for i in range(0, xf.size, 20_000):        # in blocks, to bound memory
+            s = slice(i, i + 20_000)
+            out[s] = np.sum((fx(np.outer(xf[s] - x0, kx)) @ c)
+                            * fy(np.outer(yf[s] - y0, ky)), axis=1)
+        return (q / (self.porosity * self.total_compressibility
+                     * self.thickness)) * out.reshape(X.shape)
+
     def _line_source(self, r2: np.ndarray, dt: float, q: float) -> np.ndarray:
         """Theis response to a rate step ``q`` acting for ``dt`` seconds."""
         if dt <= 0 or q == 0.0:
@@ -338,7 +402,9 @@ class AquiferModel:
 
         ``x`` and ``y`` may be scalars or arrays of any matching shape.
         Superposition is exact in both time (rate steps) and space (wells and
-        their images).
+        their images). In a bounded reservoir the finite image lattice covers
+        the early part of each step and :meth:`_late_time` the rest, so a
+        closed reservoir keeps the pressure its volume balance requires.
         """
         x = np.atleast_1d(np.asarray(x, float))
         y = np.atleast_1d(np.asarray(y, float))
@@ -349,6 +415,7 @@ class AquiferModel:
         span = np.hypot(self.boundary.xmax - self.boundary.xmin,
                         self.boundary.ymax - self.boundary.ymin)
         prune = reach + span
+        t_img = self._image_time()
 
         for w in wells:
             if w.kind == "monitor":
@@ -360,7 +427,10 @@ class AquiferModel:
                 if t <= t0:
                     continue
                 q_res = dq / self.rho_co2 if w.kind == "injector" else dq
-                dp += np.sum(self._line_source(r2, t - t0, q_res) * ws, axis=-1)
+                dt = t - t0
+                dp += np.sum(self._line_source(r2, min(dt, t_img), q_res) * ws, axis=-1)
+                if dt > t_img:
+                    dp += self._late_time(x, y, w.x, w.y, t_img, dt, q_res)
 
             if include_skin_at_well:
                 s_a = self.apparent_skin(w, t)

@@ -192,6 +192,9 @@ FIELD = {
               "land in the right place in GIS. An EPSG code is exact; an "
               "origin longitude and latitude is a local approximation that "
               "degrades with distance from that origin.",
+    "crs_offset": "Added to the model x and y before the transform, in the units of the EPSG "
+                  "system. Leave 0 only if the model coordinates are already eastings and "
+                  "northings.",
     "epsg": "Projected CRS of the model's local frame. Texas State Plane and "
             "UTM zone 14N (EPSG:32614) cover most of the state. Check the "
             "units: several Texas codes are in US survey feet, not metres.",
