@@ -44,7 +44,7 @@ numerical modeling results" -- that is exactly the role intended here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.special import exp1
@@ -110,13 +110,12 @@ class Well:
 
     def end_of_injection(self) -> float:
         """Time at which the well last stops injecting (s)."""
-        last = 0.0
+        end, injecting = 0.0, False
         for t0, q in sorted(self.schedule):
-            if q > 0:
-                last = t0
-            elif q == 0 and last:
-                return t0
-        return last
+            if q > 0 or injecting:          # a later restart moves the end on
+                end = t0
+            injecting = q > 0
+        return end
 
 
 def constant_rate_well(name: str, x: float, y: float, mass_rate: float,
@@ -477,18 +476,28 @@ class AquiferModel:
         Reports the pressure increase on the four boundary faces at time
         ``t``; if it approaches ``threshold`` the domain is too small and the
         AoR will be distorted by the boundary.
+
+        A constant-pressure face has no buildup of its own, however much it
+        drains the reservoir. It is judged by the buildup an unbounded
+        reservoir would have there, which is what the face takes away: the
+        difference between the two solutions is largest on the boundary.
         """
         if self.boundary.kind == "infinite":
             return {"kind": "infinite", "boundary_effect": "none"}
         n = 101
         xs = np.linspace(self.boundary.xmin, self.boundary.xmax, n)
         ys = np.linspace(self.boundary.ymin, self.boundary.ymax, n)
-        faces = {
-            "xmin": self.delta_p(np.full(n, self.boundary.xmin), ys, t, wells),
-            "xmax": self.delta_p(np.full(n, self.boundary.xmax), ys, t, wells),
-            "ymin": self.delta_p(xs, np.full(n, self.boundary.ymin), t, wells),
-            "ymax": self.delta_p(xs, np.full(n, self.boundary.ymax), t, wells),
+        unbounded = replace(self, boundary=Boundary(kind="infinite"))
+        lines = {
+            "xmin": (np.full(n, self.boundary.xmin), ys),
+            "xmax": (np.full(n, self.boundary.xmax), ys),
+            "ymin": (xs, np.full(n, self.boundary.ymin)),
+            "ymax": (xs, np.full(n, self.boundary.ymax)),
         }
+        faces = {}
+        for (name, (fx, fy)), side in zip(lines.items(), self.boundary.sides, strict=True):
+            model = unbounded if side == "constant_pressure" else self
+            faces[name] = model.delta_p(fx, fy, t, wells)
         peak = {k: float(np.max(v)) for k, v in faces.items()}
         worst = max(peak.values())
         return {

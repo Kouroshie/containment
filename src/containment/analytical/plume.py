@@ -114,6 +114,10 @@ class NordbottenCeliaPlume:
     2-4.5x further than a naive volume balance -- the single biggest reason a
     volumetric AoR estimate is not defensible.
 
+    These equations describe an unfavourable displacement, ``Gamma > 1``. At
+    or below 1 the front is stable and moves as a piston, so the shape is
+    taken at ``Gamma = 1``: full thickness out to the volumetric radius.
+
     The profile integrates to exactly the injected volume; this is asserted in
     the test suite.
     """
@@ -126,6 +130,7 @@ class NordbottenCeliaPlume:
                       if gamma is None else float(gamma))
         if self.gamma <= 0:
             raise ValueError("mobility ratio Gamma must be positive")
+        self._shape = max(self.gamma, 1.0)      # a stable front is a piston
 
     # ------------------------------------------------------------------ #
     def _chi(self, r, volume_injected):
@@ -135,7 +140,7 @@ class NordbottenCeliaPlume:
 
     def interface_height(self, r, volume_injected: float):
         """CO2 column height ``h_c`` (m) at radius ``r`` (m)."""
-        g = self.gamma
+        g = self._shape
         chi = self._chi(r, volume_injected)
         with np.errstate(divide="ignore", invalid="ignore"):
             mid = (np.sqrt(2.0 * g / np.maximum(chi, 1e-300)) - 1.0) / (g - 1.0) \
@@ -149,7 +154,7 @@ class NordbottenCeliaPlume:
             return 0.0
         vol = mass_injected / self.inp.rho_co2
         phi_e = self.inp.effective_porosity
-        return float(np.sqrt(self.gamma * vol / (np.pi * phi_e * self.inp.thickness)))
+        return float(np.sqrt(self._shape * vol / (np.pi * phi_e * self.inp.thickness)))
 
     def fully_swept_radius(self, mass_injected: float) -> float:
         """Radius inside which CO2 occupies the full formation thickness."""
@@ -157,7 +162,7 @@ class NordbottenCeliaPlume:
             return 0.0
         vol = mass_injected / self.inp.rho_co2
         phi_e = self.inp.effective_porosity
-        return float(np.sqrt(vol / (np.pi * self.gamma * phi_e * self.inp.thickness)))
+        return float(np.sqrt(vol / (np.pi * self._shape * phi_e * self.inp.thickness)))
 
     def describe(self) -> dict:
         return {"model": self.name, "mobility_ratio_gamma": self.gamma}

@@ -206,6 +206,9 @@ class PISCResult:
         stab = self.stabilisation_year()
         pres = self.pressure_below_threshold_year()
         end = self.injection_end_year
+        if self.times_years[-1] <= end + 1e-6:
+            # Nothing after injection was modelled, so no test can be met.
+            stab = pres = np.nan
         candidates = {
             "plume stabilisation": (stab - end) if np.isfinite(stab) else np.nan,
             "pressure below AoR threshold": (pres - end) if np.isfinite(pres) else np.nan,

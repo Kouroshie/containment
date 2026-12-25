@@ -313,7 +313,15 @@ def delineate(x: np.ndarray, y: np.ndarray, *,
                 "delineated; see containment.threshold")
         else:
             press_poly = field_to_polygons(x, y, dp_field, threshold_pressure, min_area)
-            if press_poly.is_empty:
+            peak = np.nanmax(dp_field) if np.isfinite(dp_field).any() else -np.inf
+            if press_poly.is_empty and peak >= threshold_pressure:
+                warnings.append(
+                    f"pressure buildup reaches {U.pressure_out(float(peak), 'psi'):,.0f} psi, "
+                    f"above the {U.pressure_out(threshold_pressure, 'psi'):,.0f} psi "
+                    "threshold, but the pressure front could not be drawn: too few "
+                    "neighbouring cells have a value, or the area is below min_area. "
+                    "The AoR shown leaves it out; use a finer or complete grid.")
+            elif press_poly.is_empty:
                 warnings.append(
                     f"no cell exceeds the {U.pressure_out(threshold_pressure, 'psi'):,.0f} psi "
                     "threshold: the pressure front does not contribute to the AoR. "

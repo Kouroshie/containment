@@ -320,6 +320,22 @@ def to_shapefile(result, path: str, crs: LocalCRS | None = None,
     ``path`` ending in ``.zip`` produces the archive every GIS accepts as a
     single file; any other extension writes the loose .shp/.shx/.dbf/.prj set.
     """
+    if path.lower().endswith(".zip"):
+        # build the parts in a folder of their own: a loose survey.shp beside
+        # survey.zip belongs to somebody else
+        import tempfile
+        import zipfile
+
+        name = os.path.basename(path)[:-4]
+        with tempfile.TemporaryDirectory() as tmp:
+            to_shapefile(result, os.path.join(tmp, name + ".shp"), crs, properties)
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                for ext in (".shp", ".shx", ".dbf", ".prj"):
+                    part = os.path.join(tmp, name + ext)
+                    if os.path.exists(part):
+                        z.write(part, name + ext)
+        return path
+
     import shapefile  # pyshp
 
     base = dict(properties or {})
@@ -328,8 +344,8 @@ def to_shapefile(result, path: str, crs: LocalCRS | None = None,
               ("pressure_front", result.pressure_front))
              if geom is not None and not geom.is_empty]
 
-    stem = path[:-4] if path.lower().endswith(".zip") else os.path.splitext(path)[0]
-    writer = shapefile.Writer(stem, shapeType=shapefile.POLYGON)
+    stem = os.path.splitext(path)[0]
+    writer = shapefile.Writer(stem + ".shp", shapeType=shapefile.POLYGON)
     # dBase field names are capped at 10 characters, which is why these are
     # abbreviated rather than matching the GeoJSON property names.
     writer.field("component", "C", size=20)
@@ -369,16 +385,6 @@ def to_shapefile(result, path: str, crs: LocalCRS | None = None,
         with open(stem + ".prj", "w", encoding="utf-8") as fh:
             fh.write(prj)
 
-    if path.lower().endswith(".zip"):
-        import zipfile
-
-        members = [stem + ext for ext in (".shp", ".shx", ".dbf", ".prj")
-                   if os.path.exists(stem + ext)]
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            for m in members:
-                z.write(m, os.path.basename(m))
-        for m in members:
-            os.unlink(m)
     return path
 
 

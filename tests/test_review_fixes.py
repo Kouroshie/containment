@@ -387,3 +387,363 @@ def test_resting_on_the_mud_column_alone_is_flagged():
     assert best.method.startswith("Method 3")
     assert any("mud column alone" in w for w in best.warnings)
     assert not any("mud column alone" in w for r in res for w in r.warnings)
+
+
+# ==========================================================================
+# the smaller findings of the same review
+# ==========================================================================
+def _constant_box(half=2500.0):
+    return _model(_box("constant_pressure", half, order=30, max_images=10_000))
+
+
+def test_a_constant_pressure_edge_is_judged_by_what_it_takes_away():
+    wells = [constant_rate_well("I", 0.0, 0.0, 7.0, 0.0, 10 * YR)]
+    near = _constant_box().influence_check(wells, 10 * YR, 2e5)
+    assert near["verdict"].startswith("ENLARGE")
+    # the edge itself stays at zero buildup, which is what hid the problem
+    assert _constant_box().delta_p(1500.0, 0.0, 10 * YR, wells) < 1e5
+    far = _model(_box("constant_pressure", 60_000.0)).influence_check(wells, 1 * YR, 2e5)
+    assert far["verdict"] == "boundary influence negligible"
+
+
+def test_a_closed_edge_is_still_judged_on_the_edge():
+    wells = [constant_rate_well("I", 0.0, 0.0, 7.0, 0.0, 10 * YR)]
+    m = _model(_box("noflow"))
+    out = m.influence_check(wells, 10 * YR, 2e5)
+    edge = float(np.max(m.delta_p(np.full(101, 2500.0), np.linspace(-2500, 2500, 101),
+                                  10 * YR, wells)))
+    assert out["max_dp_on_faces_psi"]["xmax"] == pytest.approx(U.pressure_out(edge, "psi"))
+    assert out["verdict"].startswith("ENLARGE")
+
+
+@pytest.mark.parametrize("gamma", [0.1, 0.5, 1.0, 1.5, 8.0])
+def test_the_sharp_interface_holds_the_injected_volume(gamma):
+    from containment.analytical.plume import NordbottenCeliaPlume, PlumeInputs
+    from containment.analytical.relperm import BrooksCorey
+
+    inp = PlumeInputs(50.0, 0.2, 1e-13, 700.0, 5e-5, 1050.0, 5e-4,
+                      relperm=BrooksCorey(swr=0.3, sgr=0.2))
+    pl = NordbottenCeliaPlume(inp, gamma)
+    vol = np.pi * 100.0 ** 2 * 50.0 * inp.effective_porosity
+    mass = vol * 700.0
+    r = np.linspace(0.0, 400.0, 400_001)
+    held = np.trapezoid(pl.interface_height(r, vol) * 2 * np.pi * r, r) * inp.effective_porosity
+    assert held == pytest.approx(vol, rel=2e-3)
+    assert pl.fully_swept_radius(mass) <= pl.radius(mass) + 1e-9
+    if gamma <= 1.0:                        # a stable, piston-like front
+        assert pl.radius(mass) == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("schedule, end", [
+    ([(0.0, 7.0), (946_728_000.0, 0.0)], 946_728_000.0),
+    ([(1.0, 2.0), (3.0, 0.0), (4.0, 2.0), (6.0, 0.0)], 6.0),
+    ([(0.0, 5.0), (2.0, 3.0), (9.0, 0.0), (12.0, 0.0)], 9.0),
+    ([(0.0, 0.0)], 0.0),
+])
+def test_the_end_of_injection_is_the_last_shut_in(schedule, end):
+    from containment.analytical.pressure import Well
+
+    assert Well(name="I", x=0.0, y=0.0, schedule=schedule).end_of_injection() == end
+
+
+def test_method2_with_no_density_contrast_is_not_applicable():
+    r = threshold.method2_nicot_uniform(rho_inj=990.0, rho_usdw=1000.0, depth_usdw=200.0,
+                                        depth_inj=1200.0, p_inj=11_708_583.5, p_usdw=2e6)
+    assert r.delta_p_critical < 0 and r.regime == "hydrostatic"
+    assert not r.applicable
+
+
+def test_coolprop_viscosity_is_never_swapped_silently(monkeypatch):
+    from containment import fluids
+
+    monkeypatch.setattr(fluids, "HAVE_COOLPROP", False)
+    with pytest.raises(RuntimeError, match="CoolProp"):
+        fluids.co2_viscosity(10e6, 313.15, backend="coolprop")
+    assert fluids.co2_viscosity(10e6, 313.15) == pytest.approx(4.716e-5, rel=1e-3)
+
+
+def _small_ve(n=2, cell=10.0, boundary="constant_pressure", thick=10.0, dissolution=0.0):
+    from containment.analytical.relperm import BrooksCorey
+
+    grid = Grid(nx=n, ny=n, dx=cell, dy=cell)
+    props = GridProperties(grid, thickness=thick, porosity=0.2, permeability=1e-13)
+    return grid, VESolver(props, rho_co2=700.0, mu_co2=5e-5, rho_brine=1050.0, mu_brine=5e-4,
+                          total_compressibility=1e-9, reference_pressure=1.5e7,
+                          relperm=BrooksCorey(swr=0.2, sgr=0.2), boundary=boundary,
+                          dissolution_fraction_per_year=dissolution)
+
+
+def test_an_overfull_cell_loses_no_co2():
+    grid, solver = _small_ve()
+    w = VEWell("I", float(grid.xc[0]), float(grid.yc[0]), [(0.0, 200.0 * 700.0 / 3600.0)])
+    res = solver.run([w], 3600.0, np.array([0.0, 3600.0]))
+    held = float((res.h[-1] * grid.areas * 0.2 * 0.8).sum())
+    assert held == pytest.approx(200.0, rel=1e-3)
+    assert res.mass_balance_error < 1e-6
+    assert any("full interval thickness" in s for s in res.warnings)
+
+
+def test_co2_with_nowhere_to_go_is_reported():
+    grid, solver = _small_ve(boundary="noflow", thick=1.0)      # room for 64 m3
+    w = VEWell("I", float(grid.xc[0]), float(grid.yc[0]), [(0.0, 200.0 * 700.0 / 3600.0)])
+    res = solver.run([w], 3600.0, np.array([0.0, 3600.0]))
+    assert res.mass_balance_error == pytest.approx(1 - 64 / 200, abs=0.01)
+    assert any("mass-balance error" in s for s in res.warnings)
+
+
+def test_dissolved_co2_is_not_called_an_error():
+    grid, solver = _small_ve(n=6, cell=100.0, dissolution=0.05)
+    w = VEWell("I", float(grid.xc[2]), float(grid.yc[2]), [(0.0, 0.05), (YR, 0.0)])
+    res = solver.run([w], 5 * YR, np.array([0.0, YR, 5 * YR]))
+    assert res.mass_balance_error < 1e-6
+
+
+def test_a_run_that_stops_early_invents_no_output():
+    grid, solver = _small_ve(n=4, cell=100.0, boundary="noflow")
+    w = VEWell("I", float(grid.xc[1]), float(grid.yc[1]), [(0.0, 0.05)])
+    days = np.arange(4) * U.time(1.0, "day")
+    res = solver.run([w], days[-1], days, max_steps=1)
+    assert len(res.times) == len(res.dp) == len(res.h) == len(res.bhp["I"]) == 2
+    assert res.times[-1] <= days[1] + 1.0
+    assert any("stopped at max_steps" in s for s in res.warnings)
+    full = solver.run([w], days[-1], days)
+    assert np.allclose(full.times, days) and len(full.dp) == 4
+
+
+@pytest.mark.parametrize("bad", [{0}, {1}, {2}, {0, 2}])
+def test_a_failed_realisation_keeps_the_others_aligned(bad):
+    from containment.uncertainty import Parameter, monte_carlo
+
+    calls = iter(range(4))
+
+    def evaluate(case):
+        i = next(calls)
+        if i in bad:
+            raise ValueError("no solution")
+        return {"area": case["a"], "inside": np.ones((2, 2), bool)}
+
+    mc = monte_carlo(evaluate, [Parameter("a", 1.0, 0.5, 1.5)], n=4,
+                     grid_x=np.arange(2.0), grid_y=np.arange(2.0))
+    assert mc.failures == len(bad) and len(mc.metrics["area"]) == 4
+    assert {i for i in range(4) if np.isnan(mc.metrics["area"][i])} == bad
+    s = mc.summary()
+    assert s["failures"] == len(bad)
+    assert s["area"]["rank_correlations"][0]["spearman_rho"] == pytest.approx(1.0)
+    assert np.all(mc.exceedance == 1.0)
+
+
+def test_cells_that_exactly_meet_p90_are_inside_it():
+    from containment.uncertainty import Parameter, monte_carlo
+
+    calls = iter(range(10))
+
+    def evaluate(case):
+        m = np.zeros((5, 5), bool)
+        m[1:4, 1:4] = next(calls) > 0
+        return {"area": 1.0, "inside": m}
+
+    mc = monte_carlo(evaluate, [Parameter("a", 1.0, 0.5, 1.5)], n=10,
+                     grid_x=np.arange(5.0), grid_y=np.arange(5.0))
+    assert mc.probabilistic_aor(0.9).area >= 4.0
+
+
+def test_an_ensemble_with_no_result_says_why():
+    from containment.uncertainty import Parameter, monte_carlo
+
+    def evaluate(case):
+        raise ValueError("porosity out of range")
+
+    with pytest.raises(RuntimeError, match="porosity out of range"):
+        monte_carlo(evaluate, [Parameter("a", 1.0, 0.5, 1.5)], n=3)
+
+
+def test_a_zipped_shapefile_leaves_its_neighbours_alone(tmp_path):
+    pytest.importorskip("shapefile")
+    import zipfile
+
+    from shapely.geometry import box
+
+    from containment.io import exporters
+
+    res = delineate.AoRResult(aor=box(0, 0, 10, 10), plume=box(0, 0, 5, 5),
+                              pressure_front=box(0, 0, 10, 10), threshold_pressure=1e5)
+    exts = (".shp", ".shx", ".dbf", ".prj")
+    for e in exts:
+        (tmp_path / f"survey{e}").write_text("mine")
+    out = exporters.to_shapefile(res, str(tmp_path / "survey.zip"))
+    assert all((tmp_path / f"survey{e}").read_text() == "mine" for e in exts)
+    with zipfile.ZipFile(out) as z:         # no CRS: the neighbour's .prj stays out
+        assert sorted(z.namelist()) == ["survey.dbf", "survey.shp", "survey.shx"]
+
+
+def _book_with_wells(tmp_path, name="site.xlsx", n=3):
+    from containment.io import workbook
+
+    src = tmp_path / "source.csv"
+    src.write_text("name,x,y,total_depth\n" + "".join(f"P{i},{i},0,7000\n" for i in range(n)))
+    d = {"project": {"name": "T"}, "penetrations": {"csv": str(src), "coordinate_unit": "ft"}}
+    return workbook.to_excel(d, str(tmp_path / name))
+
+
+def test_opening_a_workbook_never_replaces_a_well_list(tmp_path):
+    from containment.io import workbook
+
+    book = _book_with_wells(tmp_path)
+    mine = tmp_path / "site_penetrations.csv"
+    mine.write_text("name,x,y\n" + "".join(f"W{i},0,0\n" for i in range(500)))
+    before = mine.read_bytes()
+    first = workbook.from_excel(book)["penetrations"]["csv"]
+    assert mine.read_bytes() == before
+    assert first != str(mine) and len(open(first).readlines()) == 4
+    # opening it again reuses the same file instead of piling up copies
+    assert workbook.from_excel(book)["penetrations"]["csv"] == first
+
+
+def test_well_units_survive_excel(tmp_path):
+    from containment.io import workbook
+
+    with open(os.path.join(os.path.dirname(__file__), "..", "examples",
+                           "epa_hypothetical_site.yaml"), encoding="utf-8") as fh:
+        import yaml
+
+        d = yaml.safe_load(fh)
+    plain = workbook.to_excel(d, str(tmp_path / "plain.xlsx"))
+    d["units"]["length"] = "ft"
+    w = d["wells"][0]
+    for k in ("latitude", "longitude"):
+        w.pop(k, None)
+    w.update(x=1000, y=2000, coordinate_unit="m", radius=0.1, radius_unit="m")
+    a = Project.from_dict(d).wells[0]
+    b = Project.from_dict(workbook.from_excel(
+        workbook.to_excel(d, str(tmp_path / "units.xlsx")))).wells[0]
+    assert (a.x, a.y, a.radius) == (1000.0, 2000.0, pytest.approx(0.1))
+    assert (b.x, b.y, b.radius) == (a.x, a.y, pytest.approx(a.radius))
+    # the columns appear only when a well uses them
+    import openpyxl
+
+    head = [c.value for c in openpyxl.load_workbook(plain)["Wells"][1]]
+    assert "coordinate_unit" not in head and "radius_unit" not in head
+
+
+def test_a_csv_whose_cells_change_with_time_keeps_its_places(tmp_path):
+    from containment.io import importers
+
+    p = tmp_path / "sim.csv"
+    p.write_text("x,y,time,dp,sg\n0,0,0,80,0.5\n100,0,0,0,0\n100,0,1,0,0\n200,0,1,0,0.2\n")
+    sim = importers.load_grid_csv(str(p), dp_col="dp", plume_col="sg")
+    assert list(sim.x) == [0.0, 100.0, 200.0]
+    top = sim.dp_max()
+    assert U.pressure_out(float(top[0, 0]), "psi") == pytest.approx(80.0)
+    assert float(sim.plume_max()[0, 0]) == 0.5 and float(sim.plume_max()[0, 2]) == 0.2
+    assert np.isfinite(top).all()
+    assert any("not the same at every time" in s for s in sim.notes)
+
+
+def test_names_are_text_on_the_interactive_map():
+    pytest.importorskip("folium")
+    from types import SimpleNamespace
+
+    from shapely.geometry import box
+
+    from containment import gis
+    from containment.io.exporters import LocalCRS
+
+    bad = "North <b>Test</b><script>alert(1)</script> ${1+2} {{ 6*7 }} `x`"
+    res = delineate.AoRResult(aor=box(-900, -900, 900, 900), plume=box(-500, -500, 500, 500),
+                              pressure_front=box(-900, -900, 900, 900), threshold_pressure=1e6,
+                              plume_criterion=bad)
+    ctx = gis.MapContext(LocalCRS(origin_lon=-97.0, origin_lat=30.0), note=bad)
+    pen = corrective.ArtificialPenetration(bad, 0.0, 0.0, status=bad, total_depth=2000.0)
+    pen.in_aor, pen.action, pen.action_reason, pen.history_note = True, "monitor", bad, bad
+    plan = SimpleNamespace(wells=[pen], inside=[pen])
+    html = gis.map_html(res, ctx, title=bad, penetrations=plan,
+                        wells=[SimpleNamespace(name=bad, x=0.0, y=0.0, kind="injector")])
+    assert "<script>alert(1)" not in html and "<b>Test</b>" not in html
+    assert "North &lt;b&gt;Test" in html
+    assert "${1+2}" not in html and "`x`" not in html and " 42 " not in html
+    assert "&#123;&#123; 6*7 &#125;&#125;" in html
+
+
+def test_a_tough2_table_still_loads_on_one_common_grid(tmp_path):
+    from containment.io import importers
+
+    p = tmp_path / "out.txt"
+    p.write_text("TIME 0\nELEM X Y Z P SG\nA 0 0 0 100000 0.2\nB 100 0 0 300000 0.4\n"
+                 "TIME 10\nELEM X Y Z P SG\nB 100 0 0 200000 0.5\nC 200 0 0 100000 0.1\n")
+    sim = importers.load_tough_elem(str(p))
+    assert list(sim.x) == [0.0, 100.0, 200.0] and sim.dp.shape == (2, 1, 3)
+    assert sim.dp_max().tolist() == [[0.0, 200000.0, 0.0]]
+    assert sim.plume_max().tolist() == [[0.2, 0.5, 0.1]]
+
+
+def test_too_few_cells_to_contour_is_not_called_no_exceedance():
+    f = np.array([[8e5, np.nan], [np.nan, 8e5]])
+    r = delineate.delineate(np.array([0.0, 100.0]), np.array([0.0, 100.0]),
+                            dp_field=f, threshold_pressure=3e5)
+    text = " ".join(r.warnings)
+    assert "no cell exceeds" not in text and "could not be drawn" in text
+
+
+def test_a_dotted_shapefile_name_keeps_its_parts(tmp_path):
+    pytest.importorskip("shapefile")
+    import zipfile
+
+    from shapely.geometry import box
+
+    from containment.io import exporters
+
+    res = delineate.AoRResult(aor=box(0, 0, 10, 10), plume=box(0, 0, 5, 5),
+                              pressure_front=box(0, 0, 10, 10), threshold_pressure=1e5)
+    with zipfile.ZipFile(exporters.to_shapefile(res, str(tmp_path / "survey.v2.zip"))) as z:
+        assert sorted(z.namelist()) == ["survey.v2.dbf", "survey.v2.shp", "survey.v2.shx"]
+
+
+def test_dissolution_leaves_no_phantom_residual_co2():
+    grid, solver = _small_ve(cell=100.0, boundary="noflow", dissolution=1.0)
+    wells = [VEWell(f"I{i}{j}", float(x), float(y), [(0.0, 0.05), (U.DAY, 0.0)])
+             for i, x in enumerate(grid.xc) for j, y in enumerate(grid.yc)]
+    res = solver.run(wells, U.DAY + YR, np.array([0.0, U.DAY, U.DAY + YR]), dt_max=YR)
+    assert res.mass_balance_error < 1e-6
+    assert float(np.abs(res.hmax[-1]).max()) < 1e-9 and float(res.h[-1].max()) < 1e-9
+
+
+def test_a_restarted_well_ends_injection_at_its_last_stop():
+    from containment.config import WellSpec
+
+    def stop(*steps):
+        return WellSpec(name="A", x=0, y=0, schedule=list(steps)).stop_time()
+
+    assert stop((0.0, 3.0), (5.0, 0.0), (8.0, 3.0), (12.0, 0.0)) == 12.0
+    assert stop((0.0, 3.0), (5.0, 0.0), (8.0, 3.0)) == 8.0
+    assert stop((0.0, 3.0), (5.0, 0.0), (9.0, 0.0)) == 5.0
+
+
+@pytest.mark.parametrize("well", [
+    {"schedule": [{"year": 0, "rate": 1.0}, {"year": 5, "rate": 0.0},
+                  {"year": 8, "rate": 1.0}]},
+    {"start_date": "2030-01-01", "rate": 1.0},
+])
+def test_a_well_that_never_stops_injects_to_the_end_of_the_model(well):
+    yaml = pytest.importorskip("yaml")
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "examples", "epa_hypothetical_site.yaml"),
+              encoding="utf-8") as fh:
+        d = yaml.safe_load(fh)
+    d["units"]["rate"] = "MMT/yr"
+    d["wells"] = [{"name": "INJ-1", "x": 0, "y": 0, **well}]
+    d["model"] = {**d["model"], "end_year": 30}
+    d["model"].pop("output_years", None)
+    p = Project.from_dict(d)
+    assert p.injection_end() == pytest.approx(30 * YR)
+    years = 27.0 if "schedule" in well else 30.0
+    assert p.total_injected_mass() / 1e9 == pytest.approx(years, rel=1e-3)
+    assert any("no final stop is given for INJ-1" in w for w in p.warnings)
+
+
+def test_no_pisc_period_is_given_when_nothing_after_injection_was_modelled():
+    r = pisc.PISCResult(
+        times_years=np.array([0.0, 10.0, 20.0, 30.0]), plume_area_m2=np.full(4, 1e6),
+        pressure_area_m2=np.zeros(4), max_dp=np.zeros(4), mean_dp_in_plume=np.zeros(4),
+        injection_end_year=30.0, threshold_pressure=1e6)
+    rec = r.recommended_timeframe()
+    assert np.isnan(rec["recommended_years"]) and "EXTEND THE SIMULATION" in rec["verdict"]

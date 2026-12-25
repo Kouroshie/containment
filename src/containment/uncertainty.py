@@ -245,16 +245,18 @@ def monte_carlo(evaluate: Callable[[dict], dict], parameters: Sequence[Parameter
     u = latin_hypercube(n, len(parameters), seed=seed)
     samples = np.column_stack([p.sample(u[:, j]) for j, p in enumerate(parameters)])
 
-    metrics: dict[str, list[float]] = {}
+    metrics: dict[str, np.ndarray] = {}     # one entry per realisation, NaN if it failed
     inside_sum = None
     failures = 0
+    last_error: Exception | None = None
 
     for i in range(n):
         case = {p.name: float(samples[i, j]) for j, p in enumerate(parameters)}
         try:
             out = evaluate(case)
-        except Exception:
+        except Exception as exc:
             failures += 1
+            last_error = exc
             out = {}
         for k, v in out.items():
             if k == "inside":
@@ -262,18 +264,17 @@ def monte_carlo(evaluate: Callable[[dict], dict], parameters: Sequence[Parameter
                 inside_sum = mask if inside_sum is None else inside_sum + mask
                 continue
             if np.isscalar(v):
-                metrics.setdefault(k, []).append(float(v))
-        for k in metrics:
-            if len(metrics[k]) < i + 1 - failures:
-                metrics[k].append(float("nan"))
+                metrics.setdefault(k, np.full(n, np.nan))[i] = float(v)
         if progress:
             progress(i + 1, n)
 
+    if n and failures == n:
+        raise RuntimeError(f"every realisation failed; the last error was: {last_error}")
     exceed = (inside_sum / max(n - failures, 1)) if inside_sum is not None else None
     return MonteCarloResult(
         parameters=parameters,
         samples=samples,
-        metrics={k: np.asarray(v, float) for k, v in metrics.items()},
+        metrics=metrics,
         exceedance=exceed, x=grid_x, y=grid_y, failures=failures,
     )
 

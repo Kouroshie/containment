@@ -35,6 +35,7 @@ an unstated datum is not evidence.
 
 from __future__ import annotations
 
+import html as _html
 import io
 import json
 from dataclasses import dataclass
@@ -130,6 +131,18 @@ class MapContext:
 
 
 # ==========================================================================
+def _t(value) -> str:
+    """Project and well text for a map label: shown as typed, never as code.
+
+    The text passes through an HTML page, a JavaScript template string and a
+    Jinja template, so the characters each of them acts on are all encoded.
+    """
+    out = _html.escape(str(value))
+    for c in "\\`${}":
+        out = out.replace(c, f"&#{ord(c)};")
+    return out
+
+
 def _add_geometry(group, geom, ctx: MapContext, style: dict, tooltip: str,
                   popup_html: str | None = None):
     if geom is None or geom.is_empty:
@@ -181,7 +194,7 @@ def _legend_html(result, plan, ctx: MapContext, title: str,
         ("#0b0b0b", "dashed" if coincident else "solid",
          f"AoR &mdash; {result.area_acres:,.0f} acres "
          f"({result.area_sq_mi:,.2f} sq mi)"),
-        ("#eb6834", "solid", f"CO2 plume ({result.plume_criterion or 'modelled extent'})"),
+        ("#eb6834", "solid", f"CO2 plume ({_t(result.plume_criterion or 'modelled extent')})"),
         ("#2a78d6", "solid", f"Pressure front (dP &ge; "
                              f"{U.pressure_out(result.threshold_pressure, 'psi'):,.0f} psi)"),
     ]
@@ -235,10 +248,10 @@ def _legend_html(result, plan, ctx: MapContext, title: str,
 border:1px solid #d8d7d2;border-radius:8px;padding:11px 14px;max-width:330px;
 font:12.5px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
 color:#0b0b0b;box-shadow:0 1px 4px rgba(0,0,0,.12)">
-<div style="font-weight:600;margin-bottom:6px">{title}</div>
+<div style="font-weight:600;margin-bottom:6px">{_t(title)}</div>
 {items}
 <div style="margin-top:8px;color:#8a8983;font-size:11px">
-Georeferencing: {ctx.note}<br>
+Georeferencing: {_t(ctx.note)}<br>
 Engineering analysis, not a regulatory determination.</div>
 </div>"""
 
@@ -324,9 +337,10 @@ def _add_texnet(m, near) -> list:
             folium.RegularPolygonMarker(
                 [lat, lon], number_of_sides=3, radius=6, rotation=30, color=c, weight=1.5,
                 fill=True, fill_color=c, fill_opacity=0.75,
-                tooltip=f"UIC {p['UIC number']}: {p['lease']} {p['well']}".strip(),
+                tooltip=_t(f"UIC {p['UIC number']}: {p['lease']} {p['well']}".strip()),
                 popup=folium.Popup(
-                    f"<b>UIC {p['UIC number']}</b> (API {p['API']})<br>{p['lease']} {p['well']}"
+                    f"<b>UIC {_t(p['UIC number'])}</b> (API {_t(p['API'])})"
+                    f"<br>{_t(p['lease'])} {_t(p['well'])}"
                     f"<br>injection interval {interval}"
                     f"<br>reports {p['first injection report']} to {p['last injection report']}"
                     f"<br>pressure reports: {p['pressure reports']}", max_width=320)).add_to(g)
@@ -420,7 +434,7 @@ def build_map(result, ctx: MapContext, *, wells=None, penetrations=None,
     g_plume = folium.FeatureGroup(name="CO2 plume", show=True)
     _add_geometry(g_plume, result.plume, ctx, STYLE["plume"],
                   tooltip="CO2 plume",
-                  popup_html=f"<b>CO2 plume</b><br>{result.plume_criterion}<br>"
+                  popup_html=f"<b>CO2 plume</b><br>{_t(result.plume_criterion)}<br>"
                              f"{U.area_out(result.plume.area, 'acres'):,.0f} acres"
                              if not result.plume.is_empty else None)
     g_plume.add_to(m)
@@ -445,7 +459,7 @@ def build_map(result, ctx: MapContext, *, wells=None, penetrations=None,
                               f"({result.area_sq_mi:,.2f} sq mi)<br>"
                               f"controlled by: {result.controlling_component()}"
                               f"{aor_note}<br>"
-                              f"<span style='color:#8a8983'>{result.method}</span>"))
+                              f"<span style='color:#8a8983'>{_t(result.method)}</span>"))
     g_aor.add_to(m)
 
     # ---- wells -----------------------------------------------------------
@@ -461,8 +475,8 @@ def build_map(result, ctx: MapContext, *, wells=None, penetrations=None,
                 detail = f"<br>{U.mass_out(mass(), 'MMT'):,.2f} MMT total"
             folium.Marker(
                 [float(lat[0]), float(lon[0])],
-                tooltip=f"{w.name} ({kind})",
-                popup=folium.Popup(f"<b>{w.name}</b><br>{kind}{detail}", max_width=280),
+                tooltip=f"{_t(w.name)} ({_t(kind)})",
+                popup=folium.Popup(f"<b>{_t(w.name)}</b><br>{_t(kind)}{detail}", max_width=280),
                 icon=folium.Icon(color="black" if kind == "injector" else "green",
                                  icon="arrow-down" if kind == "injector" else "arrow-up",
                                  prefix="fa")).add_to(g)
@@ -483,16 +497,16 @@ def build_map(result, ctx: MapContext, *, wells=None, penetrations=None,
             lon, lat = ctx.lonlat(np.array([w.x]), np.array([w.y]))
             depth = (f"{U.length_out(w.total_depth, 'ft'):,.0f} ft"
                      if np.isfinite(w.total_depth) else "depth not recorded")
-            body = (f"<b>{w.name}</b>"
-                    + (f" &middot; {w.api}" if w.api else "")
-                    + f"<br>{w.kind}, {w.status}<br>TD {depth}")
+            body = (f"<b>{_t(w.name)}</b>"
+                    + (f" &middot; {_t(w.api)}" if w.api else "")
+                    + f"<br>{_t(w.kind)}, {_t(w.status)}<br>TD {depth}")
             if w.in_aor:
                 colour = ACTION_STYLE.get(w.action, ("#8a8983",))[0]
-                body += (f"<br><b style='color:{colour}'>{w.action}</b>"
-                         f"<br><span style='color:#52514e'>{w.action_reason}</span>")
+                body += (f"<br><b style='color:{colour}'>{_t(w.action)}</b>"
+                         f"<br><span style='color:#52514e'>{_t(w.action_reason)}</span>")
                 if w.history_note:
                     body += (f"<br><i style='color:#52514e'>Texas history: "
-                             f"{w.history_note}</i>")
+                             f"{_t(w.history_note)}</i>")
                 if np.isfinite(w.arrival_year_plume):
                     body += (f"<br>plume arrives year "
                              f"{w.arrival_year_plume:,.0f}")
@@ -504,8 +518,8 @@ def build_map(result, ctx: MapContext, *, wells=None, penetrations=None,
             folium.CircleMarker(
                 [float(lat[0]), float(lon[0])], radius=6, color=colour,
                 weight=2, fill=True, fillOpacity=0.85,
-                tooltip=(f"{w.name}: {w.action or 'outside the AoR'} ({w.status})"
-                         if w.in_aor else f"{w.name}: outside the AoR ({w.status})"),
+                tooltip=(f"{_t(w.name)}: {_t(w.action or 'outside the AoR')} ({_t(w.status)})"
+                         if w.in_aor else f"{_t(w.name)}: outside the AoR ({_t(w.status)})"),
                 popup=folium.Popup(body, max_width=340)).add_to(target)
         for g in list(groups.values()) + [other]:
             g.add_to(m)

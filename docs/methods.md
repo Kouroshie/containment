@@ -288,6 +288,9 @@ With `chi = 2 pi phi_eff H r^2 / (Q t)` and `phi_eff = phi (1 - Swr)`:
 | `2/Gamma < chi < 2 Gamma` | `h_c/H = (sqrt(2 Gamma / chi) - 1)/(Gamma - 1)` |
 | `chi >= 2 Gamma` | `h_c/H = 0` |
 
+These equations need `Gamma > 1`. At or below 1 the front is stable and moves as
+a piston, so the plume is taken at the volumetric radius.
+
 The nose sits at `chi = 2 Gamma`, so
 
 ```
@@ -453,9 +456,10 @@ volume balance with rock and fluid compressibility, then an explicit,
 CFL-limited, upwind update of `V`. A step that proves longer than the CFL
 limit is rejected and both parts are solved again, so pressure and saturation
 always advance over the same interval. Timesteps land exactly on every well rate
-change. Cells that fill the whole interval spill the excess to the
-lowest-potential open neighbour, and any volume that cannot be placed is
-tracked and reported as a mass-balance error.
+change. Cells that fill the whole interval share the excess among their open
+neighbours at lower potential. Excess with nowhere to go stays in its cell and
+is reported as a mass-balance error. A run that stops early returns only the
+times it computed.
 
 Reference: Nordbotten & Celia (2012), *Geological Storage of CO2: Modeling
 Approaches for Large-Scale Simulation*, Wiley.

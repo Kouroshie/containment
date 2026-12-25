@@ -245,6 +245,59 @@ def test_uploaded_wells_reach_the_gis_map_coloured_by_action(monkeypatch):
     assert not any("To show wells here" in c.value for c in at.caption)
 
 
+def test_an_uploaded_yaml_cannot_open_a_file_on_the_server(monkeypatch, tmp_path):
+    import json
+
+    import streamlit as st
+    import yaml
+
+    secret = tmp_path / "private_wells.csv"
+    secret.write_text("name,x,y\nSECRET-1,0,0\n")
+    with open(os.path.join(os.path.dirname(APP), "..", "examples",
+                           "epa_hypothetical_site.yaml"), encoding="utf-8") as fh:
+        d = yaml.safe_load(fh)
+    d["penetrations"] = {"csv": str(secret), "coordinate_unit": "ft"}
+    up = _Upload("site.yaml", yaml.safe_dump(d).encode())
+    real = st.file_uploader
+    monkeypatch.setattr(st, "file_uploader", lambda label, *a, key=None, **k:
+                        up if key == "proj_up" else real(label, *a, key=key, **k))
+    at = _at(120)
+    at.session_state["source"] = "Upload project"
+    at.run()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    got = at.session_state["_upload_dict"]
+    assert "csv" not in got["penetrations"] and "private_wells" not in json.dumps(got, default=str)
+    assert any("upload the list itself" in n for n in got["workbook_notes"])
+
+
+@pytest.mark.slow
+def test_removing_an_uploaded_well_list_brings_back_the_runs_own_plan(monkeypatch):
+    import streamlit as st
+
+    csv = b"name,type,status,latitude,longitude,total_depth\nOLD-1,dry hole,abandoned,31.9690,-99.9015,7000\n"
+    real, state = st.file_uploader, {"file": None}
+
+    def fake(label, *a, key=None, **k):
+        if key == "pens":
+            st.session_state["pens"] = state["file"]
+            return state["file"]
+        return real(label, *a, key=key, **k)
+
+    monkeypatch.setattr(st, "file_uploader", fake)
+    at = _go(_run(_at()), "corrective")
+    own = at.session_state["result"].corrective
+    state["file"] = _Upload("wells.csv", csv)
+    at.run()
+    at.run()                                  # the upload is seen from this rerun on
+    assert [w.name for w in at.session_state["result"].corrective.wells] == ["OLD-1"]
+    state["file"] = None
+    at.run()
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["result"].corrective is own
+
+
 @pytest.mark.slow
 def test_the_offshore_box_switches_the_form_to_the_mud_line():
     at = _go(_at(), "site")

@@ -816,7 +816,16 @@ def _read_project_file(up) -> dict:
         return workbook.from_excel(book)
     import yaml
 
-    return yaml.safe_load(up.getvalue().decode("utf-8"))
+    d = yaml.safe_load(up.getvalue().decode("utf-8"))
+    pens = d.get("penetrations") if isinstance(d, dict) else None
+    if isinstance(pens, dict) and pens.pop("csv", None):
+        # the path names a file on the machine that runs the app, which is not
+        # the visitor's: never open it on their behalf
+        d["workbook_notes"] = [*(d.get("workbook_notes") or []),
+                               "the project file names a well list by its path, and an "
+                               "uploaded file cannot open one: upload the list itself on "
+                               "the Corrective action page"]
+    return d
 
 
 def _not_form_note() -> bool:
@@ -1843,8 +1852,10 @@ else:
     # can draw, until the next Run replaces the object.
     rp = getattr(res, "project", None) or project
     pens_plan, pens_error = _screen_upload(rp, res)
-    if pens_plan is not None:
-        res.corrective = pens_plan
+    # an uploaded list stands in for the run's own plan only while it is there
+    if SS.get("_own_plan", (None,))[0] != id(res):
+        SS["_own_plan"] = (id(res), res.corrective)
+    res.corrective = pens_plan if pens_plan is not None else SS["_own_plan"][1]
     if page == "summary":
         page_summary(rp, res)
     elif page == "maps":

@@ -18,6 +18,7 @@ is worse than no spreadsheet.
 from __future__ import annotations
 
 import csv
+import io
 import os
 from typing import Any
 
@@ -50,6 +51,8 @@ _WELL_COLUMNS = ["name", "kind", "zone", "latitude", "longitude", "x", "y",
                  "rate", "rate_unit", "start_year", "stop_year",
                  "start_date", "stop_date", "max_bhp", "radius", "schedule",
                  "interval", "open_top_depth", "open_thickness"]
+# Units a well may carry of its own: a column only when a well uses one.
+_WELL_UNIT_COLUMNS = ["coordinate_unit", "radius_unit"]
 
 # Drop-down choices on the key/value sheets: sheet -> key -> values. They only
 # suggest; every spelling the units module knows can still be typed.
@@ -513,7 +516,8 @@ def to_excel(project, path: str, *, penetrations_csv: str | None = None,
                 f"{s.get('year', s.get('date', ''))}:{s.get('rate', '')}"
                 for s in row["schedule"])
         wells.append(row)
-    _table_sheet(wb, "Wells", wells, _WELL_COLUMNS)
+    _table_sheet(wb, "Wells", wells, _WELL_COLUMNS + [
+        c for c in _WELL_UNIT_COLUMNS if any(w.get(c) for w in wells)])
 
     # ---- faults
     faults = []
@@ -559,6 +563,29 @@ def to_excel(project, path: str, *, penetrations_csv: str | None = None,
 
 
 # ==========================================================================
+def _write_beside(path: str, text: str) -> str:
+    """Write ``text`` to ``path``, or to a numbered name if another file is there.
+
+    Opening a workbook is a read: it must not replace a list the user keeps.
+    A file that already holds the same text is used as it is.
+    """
+    stem, ext = os.path.splitext(path)
+    data = text.encode("utf-8")
+    k = 1
+    while True:
+        try:
+            with open(path, "xb") as fh:
+                fh.write(data)
+            return path
+        except FileExistsError:
+            if os.path.isfile(path):
+                with open(path, "rb") as fh:
+                    if fh.read() == data:
+                        return path
+        k += 1
+        path = f"{stem}_{k}{ext}"
+
+
 def from_excel(path: str) -> dict:
     """Read a workbook written by :func:`to_excel` back into a project dict."""
     _require_openpyxl()
@@ -702,11 +729,12 @@ def from_excel(path: str) -> dict:
             for k in row:
                 if k not in cols:
                     cols.append(k)
-        with open(out_csv, "w", newline="", encoding="utf-8") as fh:
-            wr = csv.DictWriter(fh, fieldnames=cols)
-            wr.writeheader()
-            for row in pens:
-                wr.writerow(row)
+        buf = io.StringIO(newline="")
+        wr = csv.DictWriter(buf, fieldnames=cols)
+        wr.writeheader()
+        for row in pens:
+            wr.writerow(row)
+        out_csv = _write_beside(out_csv, buf.getvalue())
         unit = "m"
         header = wb["Penetrations"]["A1"].value or ""
         if "coordinate_unit:" in str(header):

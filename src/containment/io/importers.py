@@ -60,10 +60,10 @@ class SimulationImport:
         return abs(dx * dy)
 
     def dp_max(self) -> np.ndarray:
-        return self.dp.max(axis=0)
+        return _peak(self.dp)
 
     def plume_max(self) -> np.ndarray:
-        return self.plume.max(axis=0)
+        return _peak(self.plume)
 
     def summary(self) -> dict:
         return {
@@ -87,10 +87,18 @@ class SimulationImport:
 
 
 # ==========================================================================
-def _regularise(xs, ys, vals, weights=None, aggregate="max"):
-    """Collapse scattered (x, y, value) records onto a regular grid."""
-    ux = np.unique(np.round(xs, 3))
-    uy = np.unique(np.round(ys, 3))
+def _peak(stack: np.ndarray) -> np.ndarray:
+    """Cell-wise maximum over time, over the times that report the cell."""
+    out = np.where(np.isnan(stack), -np.inf, stack).max(axis=0)
+    return np.where(np.isfinite(out), out, np.nan)
+
+
+def _regularise(xs, ys, vals, ux, uy, weights=None, aggregate="max"):
+    """Collapse scattered (x, y, value) records onto the grid ``ux`` by ``uy``.
+
+    The axes come from the whole file, not from one output time, so every time
+    lands on the same cells. A cell not reported at a time is NaN (0 for "sum").
+    """
     ix = np.searchsorted(ux, np.round(xs, 3))
     iy = np.searchsorted(uy, np.round(ys, 3))
     shape = (len(uy), len(ux))
@@ -112,7 +120,7 @@ def _regularise(xs, ys, vals, weights=None, aggregate="max"):
     else:  # "top" / "bottom" / "first"
         out = np.full(shape, np.nan)
         out[iy, ix] = vals
-    return ux, uy, out
+    return out
 
 
 def load_grid_csv(path: str, *,
@@ -170,7 +178,15 @@ def load_grid_csv(path: str, *,
 
     notes = []
     dp_stack = plume_stack = None
-    ux = uy = None
+    ux = np.unique(np.round(xs, 3))
+    uy = np.unique(np.round(ys, 3))
+    cells = [set(zip(np.round(xs[ts == t], 3).tolist(), np.round(ys[ts == t], 3).tolist(),
+                     strict=True)) for t in utimes]
+    if any(c != cells[0] for c in cells[1:]):
+        notes.append(
+            "the cells in this file are not the same at every time; all times were "
+            "placed on one common grid, and a cell missing at one time counts only "
+            "at the times that report it")
 
     if dp_col:
         p0 = U.pressure(initial_pressure, pressure_unit) if dp_is_absolute else 0.0
@@ -180,7 +196,7 @@ def load_grid_csv(path: str, *,
         frames = []
         for t in utimes:
             m = ts == t
-            ux, uy, f = _regularise(xs[m], ys[m], vals[m], ws[m], aggregate)
+            f = _regularise(xs[m], ys[m], vals[m], ux, uy, ws[m], aggregate)
             frames.append(f)
         dp_stack = np.array(frames)
         if not dp_is_absolute:
@@ -204,9 +220,8 @@ def load_grid_csv(path: str, *,
         frames = []
         for t in utimes:
             m = ts == t
-            ux2, uy2, f = _regularise(xs[m], ys[m], vals[m], ws[m], aggregate)
+            f = _regularise(xs[m], ys[m], vals[m], ux, uy, ws[m], aggregate)
             frames.append(f)
-            ux, uy = ux2, uy2
         plume_stack = np.array(frames)
 
     return SimulationImport(
@@ -283,11 +298,13 @@ def load_tough_elem(path: str, *, sg_key: str = "SG", p_key: str = "P",
 
     ts = U.time(np.array(times[:len(blocks)], float), time_unit)
     dp_frames, sg_frames = [], []
-    ux = uy = None
+    every = np.array([r for b in blocks for r in b], float)
+    ux = np.unique(np.round(every[:, 0], 3))
+    uy = np.unique(np.round(every[:, 1], 3))
     for b in blocks:
         arr = np.array(b, float)
-        ux, uy, pf = _regularise(arr[:, 0], arr[:, 1], arr[:, 2], None, aggregate)
-        _, _, sf = _regularise(arr[:, 0], arr[:, 1], arr[:, 3], None, aggregate)
+        pf = _regularise(arr[:, 0], arr[:, 1], arr[:, 2], ux, uy, None, aggregate)
+        sf = _regularise(arr[:, 0], arr[:, 1], arr[:, 3], ux, uy, None, aggregate)
         dp_frames.append(pf)
         sg_frames.append(sf)
 

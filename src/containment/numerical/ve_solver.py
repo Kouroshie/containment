@@ -336,7 +336,7 @@ class VESolver:
         hmax = np.zeros(n)
         wells_cells = self._well_cells(wells)
 
-        rec_dp, rec_h, rec_hmax = [], [], []
+        rec_t, rec_dp, rec_h, rec_hmax = [], [], [], []
         rec_bhp = {w.name: [] for w in wells}
         # bottomhole pressure from the last step (Peaceman), injected mass and
         # time spent rate-limited by max_bhp, per well
@@ -345,7 +345,8 @@ class VESolver:
         throttled_s = {w.name: 0.0 for w, _ in wells_cells}
         warnings: list[str] = []
         injected_total = 0.0
-        capped_volume = 0.0
+        overfilled = 0.0        # m3 that had to leave a cell already full
+        dissolved = 0.0
 
         t = 0.0
         dt_next = dt_init          # step the solver *wants* to take
@@ -353,6 +354,7 @@ class VESolver:
         next_out = 0
 
         def record(tnow, psi_, h_, hmax_):
+            rec_t.append(tnow)
             rec_dp.append((psi_ - self.psi_init.ravel()).reshape(g.shape).copy())
             rec_h.append(h_.reshape(g.shape).copy())
             rec_hmax.append(hmax_.reshape(g.shape).copy())
@@ -581,33 +583,42 @@ class VESolver:
             for name in step_throttled:
                 throttled_s[name] += dt
             if self.dissolution > 0:
+                before = vco2.sum()
                 vco2 *= max(0.0, 1.0 - self.dissolution * dt / U.YEAR)
+                dissolved += before - vco2.sum()
+                if self.sg_res > 0:     # residual CO2 dissolves too
+                    hmax = np.minimum(hmax, vco2 / np.maximum(self.pv * self.sg_res, 1e-300))
             vco2 = np.maximum(vco2, 0.0)
 
             # ---- overfill (plume reaches the base of the interval) -----
             vmax = self.pv * self.sg_mob * self.thick
             over = vco2 - vmax
+            overfilled += float(np.maximum(over, 0.0).sum())
             for _ in range(5):
                 if not np.any(over > 1e-9):
                     break
                 spill = np.where(over > 0, over, 0.0)
-                vco2 -= spill
-                # push the excess to the lowest-potential open neighbour
-                moved = np.zeros(n)
-                h_tmp, _ = self._state_from_volume(vco2, hmax)
+                # share the excess among the open neighbours at lower potential;
+                # a cell with none keeps it, so no CO2 is lost
+                h_tmp, _ = self._state_from_volume(vco2 - spill, hmax)
                 phic = psi_new + self.drho * U.G * h_tmp + self.rho_c * U.G * self.elev
                 # only across open faces: a sealing fault or an inactive cell
                 # stops spilled CO2 just as it stops the Darcy flux
+                pairs = []
+                ways = np.zeros(n)
                 for iA, iB, T in ((self.ix_L, self.ix_R, self.Tx.ravel()),
                                   (self.iy_B, self.iy_T, self.Ty.ravel())):
                     o = T > 0
                     iA, iB = iA[o], iB[o]
                     down = np.where(phic[iA] > phic[iB], iB, iA)
                     src = np.where(phic[iA] > phic[iB], iA, iB)
-                    np.add.at(moved, down, spill[src] * 0.25)
-                vco2 = vco2 + moved
-                leftover = spill.sum() - moved.sum()
-                capped_volume += max(leftover, 0.0)
+                    pairs.append((src, down))
+                    np.add.at(ways, src, 1.0)
+                spill = np.where(ways > 0, spill, 0.0)
+                share = spill / np.maximum(ways, 1.0)
+                vco2 = vco2 - spill
+                for src, down in pairs:
+                    np.add.at(vco2, down, share[src])
                 over = vco2 - vmax
 
             psi = psi_new
@@ -617,7 +628,7 @@ class VESolver:
 
             if next_out < len(output_times) and t >= output_times[next_out] - 1e-6:
                 h, hmax = self._state_from_volume(vco2, hmax)
-                record(t, psi, h, hmax)
+                record(output_times[next_out], psi, h, hmax)
                 next_out += 1
             if verbose and step % 100 == 0:
                 print(f"  step {step:6d}  t = {U.time_out(t, 'yr'):8.2f} yr  "
@@ -625,16 +636,18 @@ class VESolver:
                       f"max dP = {U.pressure_out((psi - self.psi_init.ravel()).max(), 'psi'):8.1f} psi",
                       flush=True)
 
-        # make sure the final state is recorded
-        h, hmax = self._state_from_volume(vco2, hmax)
-        while next_out < len(output_times):
-            record(t, psi, h, hmax)
-            next_out += 1
+        # make sure the final state is recorded: at its own time when the run
+        # stopped early, because nothing after that was computed
+        finished = t >= end_time - 1e-6
+        if not rec_t or (rec_t[-1] < output_times[-1] and (finished or t > rec_t[-1] + 1e-6)):
+            h, hmax = self._state_from_volume(vco2, hmax)
+            record(output_times[-1] if finished else t, psi, h, hmax)
 
-        if step >= max_steps:
+        if not finished:
             warnings.append(
                 f"stopped at max_steps = {max_steps} (t = {U.time_out(t, 'yr'):.1f} yr "
-                f"of {U.time_out(end_time, 'yr'):.1f} yr requested)")
+                f"of {U.time_out(end_time, 'yr'):.1f} yr requested); there are no results "
+                "after that time, so the AoR and PISC are incomplete")
 
         throttled_info = {}
         for w, _ in wells_cells:
@@ -652,21 +665,24 @@ class VESolver:
                     f"or below max_bhp for {U.time_out(throttled_s[w.name], 'yr'):.1f} yr; "
                     f"{share:.0%} of the scheduled CO2 was injected")
         expected_vol = injected_total / self.rho_c
-        actual_vol = vco2.sum() + capped_volume
+        # what the reported plume can hold: excess left in a full cell is an error
+        room = self.pv * self.sg_mob * self.thick
+        actual_vol = np.minimum(vco2, room).sum() + dissolved
         mb_err = (abs(actual_vol - expected_vol) / expected_vol) if expected_vol > 0 else 0.0
         if mb_err > 0.02:
             warnings.append(
-                f"CO2 mass-balance error {mb_err:.1%}; reduce cfl or dt_max, or "
-                "refine the grid")
-        if capped_volume > 0.01 * max(expected_vol, 1e-30):
+                f"CO2 mass-balance error {mb_err:.1%}; reduce cfl or dt_max, "
+                "refine the grid, or check that the CO2 has room to spread")
+        if overfilled > 0.01 * max(expected_vol, 1e-30):
             warnings.append(
-                f"{capped_volume / max(expected_vol, 1e-30):.1%} of the injected CO2 "
-                "filled the full interval thickness -- the vertical-equilibrium "
-                "assumption is stressed; check net thickness and injection rate")
+                f"a volume equal to {overfilled / max(expected_vol, 1e-30):.1%} of the "
+                "injected CO2 reached cells whose full interval thickness was already "
+                "filled -- the vertical-equilibrium assumption is stressed; check "
+                "net thickness and injection rate")
 
         res = VEResult(
             grid=g,
-            times=output_times[:len(rec_dp)],
+            times=np.array(rec_t, float),
             dp=np.array(rec_dp),
             h=np.array(rec_h),
             hmax=np.array(rec_hmax),

@@ -168,6 +168,8 @@ def co2_viscosity(P: float, T: float, rho: float | None = None,
     """
     if backend in ("auto", "coolprop") and HAVE_COOLPROP:
         return float(_PropsSI("V", "P", P, "T", T, "CO2"))
+    if backend == "coolprop":
+        raise RuntimeError("CoolProp back-end requested but CoolProp is not installed")
     if rho is None:
         rho = co2_density(P, T, backend="builtin")
     t_star = T / 251.196

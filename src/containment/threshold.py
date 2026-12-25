@@ -203,6 +203,7 @@ def method2_nicot_uniform(rho_inj: float, rho_usdw: float,
             "are available."
         )
     if rho_inj <= rho_usdw:
+        applicable = False
         warn.append(
             "Injection-zone fluid is not denser than USDW fluid; Method 2 "
             "returns a non-positive threshold and should not be used."

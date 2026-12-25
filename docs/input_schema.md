@@ -289,7 +289,7 @@ wells:
       - {year: 0,  rate: 0.4}
       - {year: 5,  rate: 1.2}
       - {year: 18, rate: 0.6}
-      - {year: 25, rate: 0.0}
+      - {year: 25, rate: 0.0}   # always end with a zero rate
 
   # brine extraction for pressure management
   - name: EXT-1
@@ -385,6 +385,10 @@ penetrations:
   csv: legacy_wells.csv
   coordinate_unit: ft
 ```
+
+The path is read by the command line and by projects on your own machine. A YAML
+file uploaded to the browser app cannot open a file by its path: upload the list
+on the Corrective action page, or use the Excel workbook, which carries it.
 
 CSV columns, all optional except `name`, `x`, `y`:
 

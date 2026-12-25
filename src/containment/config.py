@@ -122,8 +122,18 @@ class WellSpec:
         return max(total, 0.0)
 
     def stop_time(self) -> float:
-        stops = [t for t, q in sorted(self.schedule) if q == 0.0]
-        return max(stops) if stops else max((t for t, _ in self.schedule), default=0.0)
+        """When the well last stops (s): a restart moves it on, and a schedule
+        that is still running at its last step returns that step."""
+        end, running = 0.0, False
+        for t, q in sorted(self.schedule):
+            if q != 0.0 or running:
+                end = t
+            running = q != 0.0
+        return end
+
+    def never_stops(self) -> bool:
+        """True when the last rate in the schedule is not zero."""
+        return bool(self.schedule) and sorted(self.schedule)[-1][1] != 0.0
 
 
 # ==========================================================================
@@ -337,6 +347,7 @@ class Project:
         end_given = mo.get("end_year") is not None
         p.end_time = (U.time(float(mo["end_year"]), un.time) if end_given
                       else p.injection_end() + U.time(REF.PISC_YEARS[0], "yr"))
+        p._close_open_schedules()
         if mo.get("output_years"):
             p.output_times = U.time(np.asarray(mo["output_years"], float), un.time)
             p.output_times_given = True
@@ -818,6 +829,25 @@ class Project:
         if self.threshold_datum_top:
             return self.injection_zone.top_depth
         return self.injection_zone.mid_depth
+
+    def _close_open_schedules(self) -> None:
+        """Give a well that never stops a stop at the end of the model.
+
+        The engines already keep such a well running to the end. Without a
+        stop, the end of injection and the injected mass were taken from the
+        earlier steps alone, and the PISC period was counted from too soon.
+        """
+        still_on = [w for w in self.wells if w.never_stops()
+                    and max(t for t, _ in w.schedule) < self.end_time]
+        for w in still_on:
+            w.schedule = sorted(w.schedule) + [(self.end_time, 0.0)]
+        if still_on:
+            self.warnings.append(
+                "no final stop is given for " + ", ".join(w.name for w in still_on)
+                + f": the rate is kept until the model ends in year "
+                f"{U.time_out(self.end_time, 'yr'):,.1f}, so there is no "
+                "post-injection period for these wells. End the schedule with a "
+                "zero rate, or give a stop year or stop date.")
 
     def injection_end(self) -> float:
         return max((w.stop_time() for w in self.wells if w.kind == "injector"),
