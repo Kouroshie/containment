@@ -76,6 +76,28 @@ class Grid:
         return cls(nx=len(arr), ny=len(arr), dx=arr.copy(), dy=arr.copy(),
                    x0=center[0] - span / 2, y0=center[1] - span / 2)
 
+    def widened(self, half_width: float, growth: float = 1.25) -> Grid:
+        """The same cells with coarser ones added outside, to +/- ``half_width``.
+
+        The far field is brine only and its pressure is smooth, so the added
+        cells grow without a cap and a domain many times wider costs few of them.
+        """
+        def pad(widths):
+            reach, w, out = 0.5 * float(widths.sum()), float(widths[-1]), []
+            while reach < half_width * (1 - 1e-9):
+                w *= growth
+                out.append(w)
+                reach += w
+            return np.array(out)
+
+        ox, oy = pad(self.dxs), pad(self.dys)
+        if not len(ox) and not len(oy):
+            return self
+        dx = np.concatenate([ox[::-1], self.dxs, ox])
+        dy = np.concatenate([oy[::-1], self.dys, oy])
+        return Grid(nx=len(dx), ny=len(dy), dx=dx, dy=dy,
+                    x0=self.x0 - float(ox.sum()), y0=self.y0 - float(oy.sum()))
+
     # ------------------------------------------------------------------ #
     @property
     def shape(self) -> tuple[int, int]:

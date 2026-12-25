@@ -18,7 +18,7 @@ def _sparse(lon=-94.3, **zone):
 
 def test_gulf_coast_pressure_is_a_brine_column_not_a_constant():
     p = _sparse(salinity_ppm=115000)
-    grad = U.pressure_out(p.injection_zone.initial_pressure, "psi") / 6000
+    grad = U.pressure_out(p.injection_zone.initial_pressure, "psi") / 6100   # mid-zone
     assert 0.45 < grad < 0.47                       # AAPG 0.465; Texas applications
     usdw = (U.pressure_out(p.usdw.initial_pressure, "psi") - 14.7) / 1500
     assert 0.43 < usdw < 0.44                       # a near-fresh column

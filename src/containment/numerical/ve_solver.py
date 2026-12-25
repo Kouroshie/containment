@@ -244,6 +244,17 @@ class VESolver:
         self.Tx *= act[:, :-1] & act[:, 1:]
         self.Ty *= act[:-1, :] & act[1:, :]
 
+        # half-cell transmissibility from each edge cell to the outer faces it
+        # has (two for a corner), for a constant-pressure edge
+        edge = np.zeros(g.shape)
+        to_x = 2.0 * k * dys[:, None] / dxs[None, :]
+        to_y = 2.0 * ky * dxs[None, :] / dys[:, None]
+        edge[:, 0] += to_x[:, 0]
+        edge[:, -1] += to_x[:, -1]
+        edge[0, :] += to_y[0, :]
+        edge[-1, :] += to_y[-1, :]
+        self.edge_shape = edge.ravel()
+
         idx = np.arange(g.ncells).reshape(g.shape)
         self.ix_L, self.ix_R = idx[:, :-1].ravel(), idx[:, 1:].ravel()
         self.iy_B, self.iy_T = idx[:-1, :].ravel(), idx[1:, :].ravel()
@@ -426,8 +437,7 @@ class VESolver:
                 edge[0, :] = edge[-1, :] = True
                 edge[:, 0] = edge[:, -1] = True
                 ei = self.idx[edge]
-                Tb = (self.props.permeability.ravel()[ei] * self.thick[ei]
-                      * self.krw0 / self.mu_w * 2.0)
+                Tb = self.edge_shape[ei] * self.thick[ei] * self.krw0 / self.mu_w
                 diag_extra[ei] += Tb
                 target_psi = (self.psi_init.ravel()[ei] if pb is None
                               else pb - self.rho_w * U.G

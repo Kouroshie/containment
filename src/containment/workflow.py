@@ -232,6 +232,8 @@ def _analytical_model(p: Project) -> AquiferModel:
     iz = p.injection_zone
     half_x = 0.5 * p.grid_nx * p.cell_size
     half_y = 0.5 * p.grid_ny * p.cell_size
+    if np.isfinite(p.grid_half_width):      # the edge is where the project puts it
+        half_x = half_y = p.grid_half_width
     xs = [w.x for w in p.wells] or [0.0]
     ys = [w.y for w in p.wells] or [0.0]
     cx, cy = float(np.mean(xs)), float(np.mean(ys))
@@ -253,8 +255,11 @@ def _analytical_model(p: Project) -> AquiferModel:
 
 
 def _to_analytical_wells(p: Project) -> list[Well]:
-    return [Well(name=w.name, x=w.x, y=w.y, schedule=list(w.schedule),
-                 kind=w.kind, radius=w.radius) for w in p.wells]
+    # a project gives an extraction rate as a positive number; the analytical
+    # model takes brine leaving the aquifer as negative
+    return [Well(name=w.name, x=w.x, y=w.y, kind=w.kind, radius=w.radius,
+                 schedule=[(t, -abs(q) if w.kind == "extractor" else q)
+                           for t, q in w.schedule]) for w in p.wells]
 
 
 def _to_ve_wells(p: Project) -> list[VEWell]:
@@ -304,15 +309,19 @@ def _grid_widths(g: Grid) -> tuple[float, float]:
 
 
 def _reaches_edge(plume_fields, dp_fields, plume_level: float, threshold: float,
-                  ring: int = 2) -> bool:
+                  ring: int = 2, pad: tuple[int, int] = (0, 0)) -> bool:
     """Does the plume or the above-threshold pressure reach the outer cells?
 
     Either one there means the domain, not the physics, is drawing that part
-    of the AoR line.
+    of the AoR line. ``pad`` rows and columns of far-field cells were added on
+    each side; they are too coarse to draw the line, so they count as outer.
     """
+    outer = np.ones(np.shape(dp_fields)[1:], bool)
+    j, i = pad[0] + ring, pad[1] + ring
+    outer[j:-j, i:-i] = False
+
     def on_ring(f):
-        return bool(f[:, :ring, :].any() or f[:, -ring:, :].any()
-                    or f[:, :, :ring].any() or f[:, :, -ring:].any())
+        return bool(f[:, outer].any())
     return (on_ring(np.asarray(plume_fields) >= plume_level)
             or on_ring(np.asarray(dp_fields) >= threshold))
 
@@ -322,15 +331,235 @@ VE_MAX_GROWTH = 3
 VE_MAX_CELLS = 250_000
 
 
+# the far edge of an "infinite" project is placed where the analytical model
+# says it hides at most this share of the AoR, and takes at most this share of
+# the threshold away anywhere inside the pressure front, at any time
+FAR_AOR_LOSS = 0.005
+FAR_DRAIN = 0.01
+# after the run, warn when the edge is estimated to hide this share of the AoR
+# (the estimate is usually a little low, so the limit is strict)
+EDGE_AOR_LOSS = 0.01
+EDGE_OK = "boundary influence negligible"
+
+
+def _free_and_boxed(p: Project):
+    """The unbounded analytical model, and a maker of its constant-pressure box.
+
+    Brine moves with the solver's end-point mobility, so the two agree on how
+    fast pressure travels.
+    """
+    from .analytical.pressure import Boundary
+
+    m = _analytical_model(p)
+    free = replace(m, boundary=Boundary(kind="infinite"),
+                   permeability=m.permeability * float(np.asarray(p.relperm.krw(0.0))))
+
+    def boxed(xmin, xmax, ymin, ymax):
+        return replace(free, boundary=Boundary(
+            kind="rectangle", xmin=float(xmin), xmax=float(xmax), ymin=float(ymin),
+            ymax=float(ymax), sides=("constant_pressure",) * 4))
+    return free, boxed
+
+
+def _rate_changes(p: Project) -> list[float]:
+    """Times at which a well starts, stops or changes rate, within the run (s)."""
+    return sorted({float(t) for w in p.wells for t, _ in w.schedule if 0.0 < t <= p.end_time})
+
+
+def _far_field(p: Project, g: Grid, threshold_pressure: float, factor: float = 1.0) -> Grid:
+    """``g`` with far-field cells, as wide as an infinite-acting project needs.
+
+    A VE grid is finite, and the edge that stands for "infinite" holds the
+    original pressure. The width is found before the run with the analytical
+    model: the pressure front of the unbounded reservoir is compared, along 16
+    directions, with that of a box with constant-pressure sides, and the box is
+    enlarged until both limits above hold. Pressure travels about
+    ``sqrt(4 eta t)``, which can be many times the radius of the front, so
+    that length sets the largest box. ``factor`` widens the result further.
+    """
+    if not (np.isfinite(threshold_pressure) and threshold_pressure > 0):
+        return g
+    free, boxed = _free_and_boxed(p)
+    wells = _to_analytical_wells(p)
+    cx, cy = 0.5 * (g.xf[0] + g.xf[-1]), 0.5 * (g.yf[0] + g.yf[-1])
+    half = _grid_widths(g)[0]
+    spread = max((float(np.hypot(w.x - cx, w.y - cy)) for w in p.wells), default=0.0)
+    largest = spread + 3.5 * float(np.sqrt(4.0 * free.diffusivity * p.end_time))
+    r = np.geomspace(max(p.cell_size, 1.0), max(largest, 2.0 * half), 70)
+    a = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    X, Y = cx + np.outer(np.cos(a), r), cy + np.outer(np.sin(a), r)
+    # and three rings around each injector, whose own small front the rays from
+    # the centre can pass by
+    near = np.array([(w.x + k * p.cell_size * np.cos(b), w.y + k * p.cell_size * np.sin(b))
+                     for w in p.wells if w.kind == "injector" for k in (1, 3, 9) for b in a[::3]])
+    near = near.reshape(-1, 2)
+
+    stop, changes = p.injection_end(), _rate_changes(p)
+    if len(changes) > 8:        # a long staged schedule: some evenly, and the highest
+        peak = [float(np.max(free.delta_p(near[:, 0], near[:, 1], t, wells), initial=0.0))
+                for t in changes]
+        some = set(np.linspace(0, len(changes) - 1, 6).astype(int).tolist())
+        changes = [changes[i] for i in sorted(some | set(np.argsort(peak)[-4:].tolist()))]
+    after = [stop + f * (p.end_time - stop) for f in (0.1, 0.3, 0.6, 1.0)]
+    times = sorted({round(t) for t in [*changes, 0.5 * stop, *after] if t > 0})
+    unbounded = np.array([free.delta_p(X, Y, float(t), wells) for t in times])
+    inside = unbounded >= threshold_pressure
+    by_wells = np.array([free.delta_p(near[:, 0], near[:, 1], float(t), wells) for t in times])
+    if not inside.any() and not (by_wells >= threshold_pressure).any():
+        return g.widened(factor * half) if factor > 1.0 else g
+
+    def front_area(field):      # outermost crossing on each ray
+        reach = field.max(axis=0) >= threshold_pressure
+        k = np.where(reach.any(axis=1), len(r) - 1 - np.argmax(reach[:, ::-1], axis=1), -1)
+        total = 0.0
+        for ray, i in zip(field.max(axis=0), k, strict=True):
+            if i < 0:
+                continue
+            edge = r[i]
+            if i + 1 < len(r):
+                f = (ray[i] - threshold_pressure) / max(ray[i] - ray[i + 1], 1e-30)
+                edge = r[i] * (r[i + 1] / r[i]) ** min(max(f, 0.0), 1.0)
+            total += edge ** 2
+        return total
+
+    full, h = front_area(unbounded), half
+    while h < largest:
+        box = boxed(cx - h, cx + h, cy - h, cy + h)
+        within = (np.abs(X - cx) <= h) & (np.abs(Y - cy) <= h)
+        near_in = np.hypot(near[:, 0] - cx, near[:, 1] - cy) <= h
+        held, held_by = np.zeros_like(unbounded), np.zeros_like(by_wells)
+        for n, t in enumerate(times):
+            held[n][within] = box.delta_p(X[within], Y[within], float(t), wells)
+            held_by[n][near_in] = box.delta_p(near[near_in, 0], near[near_in, 1], float(t), wells)
+        drained = max((unbounded - held)[inside].max(initial=0.0),
+                      (by_wells - held_by)[by_wells >= threshold_pressure].max(initial=0.0))
+        if (drained <= FAR_DRAIN * threshold_pressure
+                and front_area(held) >= (1.0 - FAR_AOR_LOSS) * full):
+            break
+        h *= 1.4
+    h = min(h, max(largest, half)) * factor
+    wide = g.widened(h)
+    while wide.ncells > VE_MAX_CELLS and h > half:   # the check after the run warns
+        h *= 0.8
+        wide = g.widened(max(h, half))
+    return wide
+
+
+def _edge_drain(p: Project, g: Grid, times, also=(), max_times: int = 12):
+    """Pressure that a constant-pressure model edge takes away, on the VE grid.
+
+    Yields ``(i, drained)`` for up to ``max_times`` of the output times, plus
+    every rate change and the indices in ``also``. ``drained`` is the analytical buildup of an unbounded
+    reservoir less that of the same reservoir with constant-pressure sides at
+    the grid edge. The well terms cancel, so the difference is smooth: it is
+    evaluated on about 33 by 33 of the grid lines and interpolated. Faults, dip
+    and rates cut back by a pressure limit are left out, so it is an estimate.
+    """
+    free, boxed = _free_and_boxed(p)
+    box = boxed(g.xf[0], g.xf[-1], g.yf[0], g.yf[-1])
+    wells = _to_analytical_wells(p)
+
+    def lines(c):       # half of them even by cell, half even by distance
+        even = np.searchsorted(c, np.linspace(c[0], c[-1], 17)).clip(0, len(c) - 1)
+        return c[np.unique(np.concatenate([np.linspace(0, len(c) - 1, 17).astype(int), even]))]
+
+    xs, ys = lines(g.xc), lines(g.yc)
+    X, Y = np.meshgrid(xs, ys)
+    later = [i for i, t in enumerate(times) if t > 0]
+    if not later:
+        return
+    pick = set(np.asarray(later)[np.linspace(0, len(later) - 1, max_times).astype(int)].tolist())
+    pick.update(i for i in also if times[i] > 0)
+    for t in _rate_changes(p):
+        pick.add(min(later, key=lambda i, t=t: abs(times[i] - t)))
+    for i in sorted(pick):
+        t = float(times[i])
+        d = (np.asarray(free.delta_p(X, Y, t, wells), float)
+             - np.asarray(box.delta_p(X, Y, t, wells), float))
+        rows = np.array([np.interp(g.xc, xs, r) for r in d])
+        yield int(i), np.array([np.interp(g.yc, ys, c) for c in rows.T]).T
+
+
+def _constant_edge_check(p: Project, g: Grid, ve, plume_fields, threshold_pressure: float) -> dict:
+    """How much a constant-pressure VE edge may be hiding.
+
+    The edge holds the original pressure, so its own cells show almost no
+    buildup however much it drains. The drained pressure is estimated with the
+    analytical model and added back to the VE field, and the AoR is outlined
+    again. The same corrected field shows whether the pressure really is below
+    the threshold when PISC says so.
+    """
+    dp = np.asarray(ve.dp)
+    plume = np.asarray(plume_fields).max(axis=0)
+    seen, full = dp.max(axis=0), dp.max(axis=0)
+    early = False       # below the threshold only because the edge drained it
+    # the first saved times below the threshold are the ones PISC relies on
+    under = [i for i, t in enumerate(ve.times) if t >= p.injection_end()
+             and 0.5 * threshold_pressure < dp[i].max() < threshold_pressure][:3]
+    for i, drained in _edge_drain(p, g, ve.times, also=under):
+        full = np.maximum(full, dp[i] + drained)
+        if ve.times[i] >= p.injection_end() and threshold_pressure > 0:
+            early |= bool(dp[i].max() < threshold_pressure <= (dp[i] + drained).max())
+
+    # what an unbounded reservoir would show on the faces, which the edge removes
+    free, _ = _free_and_boxed(p)
+    wells = _to_analytical_wells(p)
+    faces = dict.fromkeys(("xmin", "xmax", "ymin", "ymax"), 0.0)
+    ex, ey = np.linspace(g.xf[0], g.xf[-1], 41), np.linspace(g.yf[0], g.yf[-1], 41)
+    for t in sorted({*_rate_changes(p), float(p.end_time)}):
+        for k, x, y in (("xmin", ex[0], ey), ("xmax", ex[-1], ey),
+                        ("ymin", ex, ey[0]), ("ymax", ex, ey[-1])):
+            xx, yy = np.broadcast_arrays(np.asarray(x, float), np.asarray(y, float))
+            faces[k] = max(faces[k], float(np.max(free.delta_p(xx, yy, t, wells))))
+
+    def area(field):
+        # outlined like the reported AoR: counting cells would miss a line that
+        # moves inside one coarse cell
+        return delineate.delineate(
+            g.xc, g.yc, dp_field=field, threshold_pressure=threshold_pressure,
+            plume_field=plume, plume_level=p.plume_cutoff).area_m2
+
+    usable = np.isfinite(threshold_pressure) and threshold_pressure > 0
+    now, then = (area(seen), area(full)) if usable else (0.0, 0.0)
+    lost = max(then - now, 0.0) / then if then > 0 else 0.0
+    worst = max(faces.values())
+    beyond = usable and worst >= threshold_pressure
+    size = (f"the AoR may be about {100 * lost:.0f} % too small "
+            f"({U.area_out(then - now, 'mi2'):,.1f} sq mi, an estimate that is often low)")
+    found = [s for s, on in (
+        (size, lost >= EDGE_AOR_LOSS),
+        ("the unbounded pressure front reaches past the model edge, so more of the AoR "
+         "can be missing than this grid can show", beyond),
+        ("the pressure falls below the threshold only because the edge drains it, so the "
+         "PISC period may be too short", early)) if on]
+    return {
+        "max_dp_on_faces_psi": {k: U.pressure_out(v, "psi") for k, v in faces.items()},
+        "threshold_psi": U.pressure_out(threshold_pressure, "psi"),
+        "fraction_of_threshold": (worst / threshold_pressure if threshold_pressure
+                                  else float("nan")),
+        "estimated_aor_missing_sq_mi": U.area_out(max(then - now, 0.0), "mi2"),
+        "estimated_aor_missing_fraction": lost,
+        "pisc_shortened_by_edge": early,
+        "verdict": EDGE_OK if not found else (
+            "ENLARGE THE DOMAIN: the constant-pressure model edge drains the pressure "
+            "front: " + "; ".join(found) + ". Run again with a wider "
+            "grid (model.grid.half_width, now "
+            f"{U.length_out(_grid_widths(g)[0], 'mi'):,.0f} mi) until the result stops "
+            "changing, or with model.boundary: infinite, which widens it automatically. "
+            "Keep the edge only if the reservoir really has a constant-pressure "
+            "boundary there."),
+    }
+
+
 def _ve_boundary_check(ve, threshold_pressure: float) -> dict:
     """How much of the pressure signal is reaching the VE model boundary.
 
     EPA Section 3.3.3.2 asks that the domain and boundary conditions be tested
     so they "do not result in numerical artifacts that impact the model
     results".  This measures the buildup on the four edge rows over the whole
-    run and compares it with the AoR threshold.  Both failure modes matter: a
-    no-flow edge that is too close inflates the pressure front, and a
-    constant-pressure edge that is too close drains it and truncates the AoR.
+    run and compares it with the AoR threshold: a no-flow edge that is too
+    close inflates the pressure front.  A constant-pressure edge drains it
+    instead and shows no buildup, so :func:`_constant_edge_check` covers that.
     """
     dp = np.asarray(ve.dp)
     faces = {
@@ -427,11 +656,18 @@ def run_zone(p: Project, *, penetrations: list | None = None,
         # A buoyant plume can drift much further than either, so if the plume
         # or the above-threshold pressure reaches the outer cells the domain
         # is doubled (and the fine region widened) and the model run again.
+        # An "infinite" project gets coarse far-field cells on top of that, so
+        # that its constant-pressure edge is too far away to drain the front.
         half_o = fine_o = float("nan")
-        grown = []
+        grown, far, far_factor = [], [], 1.0
         for attempt in range(VE_MAX_GROWTH + 1):
-            g = _grid(p, plume_radius=U.length(checks["nordbotten_celia_radius_ft"], "ft"),
-                      pressure_radius=_r_press, half_width=half_o, fine_half_width=fine_o)
+            base = g = _grid(p, plume_radius=U.length(checks["nordbotten_celia_radius_ft"], "ft"),
+                             pressure_radius=_r_press, half_width=half_o, fine_half_width=fine_o)
+            if p.boundary == "infinite":
+                g = _far_field(p, base, th.delta_p_critical, far_factor)
+            pad = (g.ny - base.ny) // 2, (g.nx - base.nx) // 2
+            far = ([U.length_out(_grid_widths(q)[0], "mi") for q in (base, g)]
+                   if g is not base else [])
             run_warnings: list[str] = []
             iz = p.injection_zone
             props = GridProperties(
@@ -459,11 +695,22 @@ def run_zone(p: Project, *, penetrations: list | None = None,
             plume_fields = np.array([
                 ve_result.saturation_proxy(i, props, p.relperm)
                 for i in range(len(ve_result.times))])
-            half_now, fine_now = _grid_widths(g)
+            checks["boundary_influence"] = (
+                _ve_boundary_check(ve_result, th.delta_p_critical)
+                if p.boundary.startswith("noflow") else
+                _constant_edge_check(p, g, ve_result, plume_fields, th.delta_p_critical))
+            half_now, fine_now = _grid_widths(base)
             # a closed (no-flow) project is bounded on purpose: do not grow it
-            if (p.boundary.startswith("noflow") or attempt == VE_MAX_GROWTH
-                    or not _reaches_edge(plume_fields, ve_result.dp, p.plume_cutoff,
-                                         th.delta_p_critical)):
+            if p.boundary.startswith("noflow") or attempt == VE_MAX_GROWTH:
+                break
+            if not _reaches_edge(plume_fields, ve_result.dp, p.plume_cutoff,
+                                 th.delta_p_critical, pad=pad):
+                # the finished run is the real test of the far edge: if it still
+                # shapes the front, move it out once more
+                if (p.boundary == "infinite" and far_factor == 1.0
+                        and checks["boundary_influence"]["verdict"] != EDGE_OK):
+                    far_factor = 2.5
+                    continue
                 break
             half_o, fine_o = 2.0 * half_now, min(1.6 * fine_now, 2.0 * half_now)
             trial = _grid(p, half_width=half_o, fine_half_width=fine_o)
@@ -481,7 +728,15 @@ def run_zone(p: Project, *, penetrations: list | None = None,
                 "front reached the model edge: half-width "
                 + " then ".join(f"{a:.1f} to {b:.1f} mi" for a, b in grown)
                 + f" ({g.nx} x {g.ny} cells).")
-        checks["domain_growth"] = {"steps_mi": grown, "half_width_mi": U.length_out(_grid_widths(g)[0], "mi")}
+        if far:
+            warnings.append(
+                f"VE model widened automatically from a half-width of {far[0]:.1f} to "
+                f"{far[1]:.1f} mi with coarse outer cells ({g.nx} x {g.ny} in all): the project "
+                "is infinite-acting, and a closer constant-pressure edge would drain the "
+                "pressure front and make the AoR and the PISC period too small. For a real "
+                "pressure support at the half-width, use model.boundary: constant_pressure.")
+        checks["domain_growth"] = {"steps_mi": grown, "far_field_mi": far,
+                                   "half_width_mi": U.length_out(_grid_widths(g)[0], "mi")}
         x, y = g.xc, g.yc
         _grid_areas = g.areas
         times = ve_result.times
@@ -494,9 +749,7 @@ def run_zone(p: Project, *, penetrations: list | None = None,
         checks["grid_resolution"] = res_check
         if res_check["verdict"] != "adequate":
             warnings.append(res_check["verdict"])
-        checks["boundary_influence"] = _ve_boundary_check(
-            ve_result, th.delta_p_critical)
-        if checks["boundary_influence"]["verdict"] != "boundary influence negligible":
+        if checks["boundary_influence"]["verdict"] != EDGE_OK:
             warnings.append(checks["boundary_influence"]["verdict"])
 
     elif p.engine in ("analytical", "analytic"):

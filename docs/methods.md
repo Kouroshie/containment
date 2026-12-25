@@ -635,7 +635,8 @@ Results carry warnings rather than assuming the user will notice:
 | check | why |
 |---|---|
 | AoR touching the domain edge, or filling > 40 % of it | EPA Section 3.3.3.2: the domain must extend beyond the plume and pressure front |
-| pressure buildup on the model boundary as a fraction of the threshold | a no-flow edge that is too close inflates the front; a constant-pressure edge truncates it |
+| pressure buildup on the model boundary as a fraction of the threshold | a no-flow edge that is too close inflates the front |
+| AoR that a constant-pressure model edge may be hiding (1 % or more), an unbounded front that passes the edge, or a pressure that falls below the threshold only because the edge drains it | the edge holds the original pressure and drains the front without showing any buildup. The drained pressure is estimated as the unbounded less the bounded analytical solution and added back |
 | fewer than ~20 cells across the plume | EPA Section 2.2.7 on coarse grids misrepresenting buoyancy-driven flow |
 | CO2 mass-balance error in the VE solver | numerical integrity |
 | threshold method applied outside its pressure regime | EPA Section 3.4.1 restricts Methods 1 and 2 explicitly |

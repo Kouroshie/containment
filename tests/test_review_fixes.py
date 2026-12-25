@@ -747,3 +747,197 @@ def test_no_pisc_period_is_given_when_nothing_after_injection_was_modelled():
         injection_end_year=30.0, threshold_pressure=1e6)
     rec = r.recommended_timeframe()
     assert np.isnan(rec["recommended_years"]) and "EXTEND THE SIMULATION" in rec["verdict"]
+
+
+# ==========================================================================
+# a constant-pressure edge of the numerical model
+# ==========================================================================
+def _edge_project(half_mi, boundary="infinite", threshold=60, stop=10, years=(0, 2, 5, 10, 12, 20),
+                  end=20, wells=(), engine="ve"):
+    return Project.from_dict({
+        "units": {"length": "ft", "rate": "MMT/yr"},
+        "formation": {"injection_zone": {
+            "top_depth": 6000, "thickness": 100, "porosity": 0.2, "permeability": 100,
+            "temperature": 140, "initial_pressure": 2700, "salinity_ppm": 60000}},
+        "wells": [{"name": "I", "x": 0, "y": 0, "rate": 1.0, "start_year": 0,
+                   "stop_year": stop}, *wells],
+        "threshold": {"override": threshold},
+        "model": {"engine": engine, "end_year": end, "boundary": boundary,
+                  "output_years": list(years),
+                  "grid": {"cell_size": 1500, "half_width": half_mi * 5280,
+                           "fine_half_width": 9000, "growth": 1.25}}})
+
+
+def _edge_run(*args, **kw):
+    return workflow.run(_edge_project(*args, **kw), run_uncertainty=False)
+
+
+def test_an_infinite_project_does_not_depend_on_the_width_it_starts_from():
+    # two very wide references with opposite edges bracket the unbounded answer
+    held, closed = _edge_run(150, "constant_pressure"), _edge_run(150, "noflow")
+    assert held.aor.area_sq_mi == pytest.approx(closed.aor.area_sq_mi, rel=1e-3)
+    for half in (6, 24):
+        r = _edge_run(half)
+        assert r.aor.area_sq_mi == pytest.approx(held.aor.area_sq_mi, rel=0.01)
+        assert r.aor.plume.area == pytest.approx(held.aor.plume.area, rel=0.01)
+        assert r.analytical_checks["boundary_influence"]["verdict"] == workflow.EDGE_OK
+        assert any("widened automatically" in w for w in r.warnings)
+
+
+def test_a_model_that_is_wide_enough_keeps_its_grid():
+    r = _edge_run(64)
+    assert r.analytical_checks["domain_growth"]["far_field_mi"] == []
+    assert not any("widened automatically" in w for w in r.warnings)
+
+
+def test_wells_far_from_the_centre_widen_the_model_too():
+    # four small fronts that no ray from the centre crosses at a high threshold
+    more = [{"name": n, "x": x * 5280, "y": y * 5280, "rate": 1.0, "start_year": 0, "stop_year": 10}
+            for n, x, y in (("N", 1, 9), ("S", -1, -9), ("E", 9, -1), ("W", -9, 1))]
+    p = _edge_project(10, threshold=200, wells=more)
+    p.wells = [w for w in p.wells if w.name != "I"]
+    g = workflow._grid(p)
+    assert workflow._far_field(p, g, U.pressure(200, "psi")).nx > g.nx
+
+
+def test_a_constant_pressure_edge_stays_and_the_missing_aor_is_reported():
+    near, wide = _edge_run(24, "constant_pressure"), _edge_run(150, "constant_pressure")
+    c = near.analytical_checks["boundary_influence"]
+    missing = 1 - near.aor.area_sq_mi / wide.aor.area_sq_mi
+    assert near.analytical_checks["domain_growth"]["far_field_mi"] == []
+    assert missing > 0.03                    # the edge really does cut the AoR
+    assert c["estimated_aor_missing_fraction"] == pytest.approx(missing, rel=0.3)
+    assert any("ENLARGE THE DOMAIN" in w for w in near.warnings)
+    assert wide.analytical_checks["boundary_influence"]["verdict"] == workflow.EDGE_OK
+
+
+def test_an_edge_that_shortens_pisc_is_reported():
+    near = _edge_run(24, "constant_pressure", threshold=78)
+    assert near.pisc.recommended_timeframe()["recommended_years"] == pytest.approx(10)
+    c = near.analytical_checks["boundary_influence"]
+    assert c["pisc_shortened_by_edge"] and "PISC period may be too short" in c["verdict"]
+    r = _edge_run(24, threshold=78)          # widened: not below the threshold yet
+    assert not np.isfinite(r.pisc.recommended_timeframe()["recommended_years"])
+
+
+def test_a_front_past_a_fixed_edge_is_never_called_negligible():
+    p = _edge_project(6, "constant_pressure", threshold=5)
+    g = workflow._grid(p)
+    ve = type("V", (), {"times": np.array([0.0, p.injection_end()]),
+                        "dp": np.full((2, *g.shape), 1e6)})()
+    ve.dp[0] = 0.0                           # above the threshold in every cell
+    c = workflow._constant_edge_check(p, g, ve, np.zeros_like(ve.dp), U.pressure(5, "psi"))
+    assert c["fraction_of_threshold"] > 1 and "past the model edge" in c["verdict"]
+
+
+def test_a_closed_edge_is_still_judged_by_its_own_buildup():
+    c = _edge_run(8, "noflow").analytical_checks["boundary_influence"]
+    assert "estimated_aor_missing_fraction" not in c
+    assert c["fraction_of_threshold"] > 0.05 and "ENLARGE THE DOMAIN" in c["verdict"]
+
+
+def test_far_field_cells_leave_the_inner_grid_alone():
+    g = workflow._grid(_edge_project(8))
+    w = g.widened(80 * 1609.344)
+    n = (w.nx - g.nx) // 2
+    assert n > 0 and np.allclose(w.dxs[n:-n], g.dxs) and np.allclose(w.xc[n:-n], g.xc)
+    assert 0.5 * w.dxs.sum() >= 80 * 1609.344 and g.widened(1.0) is g
+
+
+@pytest.mark.parametrize("graded", [False, True])
+def test_the_constant_pressure_edge_matches_the_analytical_box(graded):
+    from containment.analytical.pressure import Boundary
+    from containment.numerical import GridProperties, VESolver
+    p = _edge_project(12, "constant_pressure", stop=20)
+    g = workflow._grid(p) if graded else workflow.Grid(
+        nx=61, ny=61, dx=600.0, dy=600.0, x0=-18300.0, y0=-18300.0)
+    fs, iz = p.fluid_state(), p.injection_zone
+    props = GridProperties(g, permeability=iz.permeability, porosity=iz.porosity,
+                           thickness=iz.thickness)
+    s = VESolver(props, rho_co2=fs.rho_co2, mu_co2=fs.mu_co2, rho_brine=fs.rho_brine,
+                 mu_brine=fs.mu_brine, total_compressibility=p.total_compressibility(),
+                 reference_pressure=iz.initial_pressure, relperm=p.relperm,
+                 boundary="constant_pressure")
+    ve = s.run(workflow._to_ve_wells(p), end_time=p.end_time, output_times=[0.0, p.end_time])
+    m = workflow.replace(workflow._analytical_model(p), boundary=Boundary(
+        kind="rectangle", xmin=g.xf[0], xmax=g.xf[-1], ymin=g.yf[0], ymax=g.yf[-1],
+        sides=("constant_pressure",) * 4))
+    X, Y = g.meshgrid()
+    exact = m.delta_p(X, Y, p.end_time, workflow._to_analytical_wells(p))
+    ring = np.hypot(X, Y) > 0.6 * g.xf[-1]   # away from the plume
+    assert np.abs(ve.dp[-1] - exact)[ring].max() < (0.04 if graded else 0.01) * exact[ring].max()
+
+
+def test_output_years_that_skip_the_end_of_injection_do_not_shrink_the_aor():
+    asked = _edge_project(64, threshold=150, stop=9, years=(0, 2, 5, 12, 20))
+    assert np.isclose(asked.output_times, 9 * 365.25 * 86400).sum() == 1
+    a = workflow.run(asked, run_uncertainty=False)
+    b = _edge_run(64, threshold=150, stop=9, years=(0, 2, 5, 9, 12, 20))
+    assert a.aor.area_sq_mi == pytest.approx(b.aor.area_sq_mi, rel=1e-6)
+
+
+def test_extraction_lowers_the_pressure_in_both_engines():
+    e = {"name": "E", "kind": "extractor", "x": 15000, "y": 0, "rate": 10000,
+         "start_year": 0, "stop_year": 10}
+    for engine in ("ve", "analytical"):
+        alone, managed = (_edge_run(64, engine=engine, wells=w).aor.area_sq_mi for w in ((), (e,)))
+        assert managed < 0.9 * alone, engine
+
+
+def test_a_peak_between_sampled_stages_still_widens_the_model():
+    steps = [[k, 0.01 * (1 + k % 2)] for k in range(24)] + [[24, 1.0], [25, 0.01], [26, 0.0]]
+    d = {"units": {"length": "ft", "rate": "MMT/yr"},
+         "formation": {"injection_zone": {
+             "top_depth": 6000, "thickness": 100, "porosity": 0.2, "permeability": 100,
+             "temperature": 140, "initial_pressure": 2700, "salinity_ppm": 60000}},
+         "wells": [{"name": "I", "x": 0, "y": 0,
+                    "schedule": [{"year": y, "rate": q} for y, q in steps]}],
+         "threshold": {"override": 200},
+         "model": {"engine": "ve", "end_year": 30, "boundary": "infinite",
+                   "grid": {"cell_size": 1500, "half_width": 3 * 5280,
+                            "fine_half_width": 9000, "growth": 1.25}}}
+    p = Project.from_dict(d)
+    g = workflow._grid(p)
+    th = U.pressure(200, "psi")
+    assert workflow._far_field(p, g, th).nx > g.nx
+    # and the one retry after a run always moves the edge
+    assert workflow._far_field(p, g, U.pressure(1e5, "psi"), 2.5).nx > g.nx
+
+
+def test_the_first_saved_time_below_the_threshold_is_checked():
+    near = _edge_run(24, "constant_pressure", threshold=122, years=range(21))
+    assert near.analytical_checks["boundary_influence"]["pisc_shortened_by_edge"]
+
+
+def test_a_short_stage_keeps_its_own_output_time():
+    p = _edge_project(24, stop=1 / 365.25)
+    assert np.isclose(p.output_times, 86400.0).sum() == 1
+
+
+def test_the_analytical_edge_is_at_the_half_width():
+    b = workflow._analytical_model(_edge_project(6, "noflow", engine="analytical")).boundary
+    assert b.xmax == pytest.approx(6 * 1609.344) and b.ymin == pytest.approx(-6 * 1609.344)
+
+
+def test_boundary_names():
+    for bad in (False, 0):
+        with pytest.raises(ValueError, match="model.boundary"):
+            _edge_project(8, bad)
+    assert _edge_project(8, "closed").boundary == "noflow"
+    assert _edge_project(8, "Constant-Pressure").boundary == "constant_pressure"
+    with pytest.raises(ValueError, match="model.boundary"):
+        _edge_project(8, "aquifer")
+
+
+@pytest.mark.parametrize("threshold,depth", [({}, 6150), ({"datum": "top"}, 6000),
+                                             ({"datum_depth": 6300}, 6300)])
+def test_a_default_pressure_is_taken_at_the_threshold_datum(threshold, depth):
+    p = Project.from_dict({
+        "units": {"length": "ft"}, "threshold": threshold,
+        "formation": {"injection_zone": {"top_depth": 6000, "base_depth": 6300, "thickness": 300,
+                                         "porosity": 0.2, "permeability": 100}},
+        "wells": [{"name": "I", "x": 0, "y": 0, "rate": 1, "start_year": 0, "stop_year": 5}]})
+    assert p.threshold_depth == pytest.approx(depth * 0.3048, abs=0.01)
+    psi = U.pressure_out(p.injection_zone.initial_pressure, "psi")
+    assert 0.44 * depth < psi < 0.48 * depth
+    assert any(f"{depth:,} ft, the threshold datum" in w for w in p.warnings)

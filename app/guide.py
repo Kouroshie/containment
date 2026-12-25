@@ -109,16 +109,22 @@ FIELD = {
               "heterogeneity and post-injection migration, and is what PISC "
               "needs. analytical = superposition of closed-form solutions: "
               "fast, but no gravity override and no migration after shut-in.",
-    "boundary": "infinite acts as if the aquifer never ends (usually the "
-                "conservative choice for pressure). constant_pressure "
-                "represents an open, strongly connected aquifer. noflow "
+    "boundary": "infinite acts as if the aquifer never ends: use it for a "
+                "laterally extensive formation. The model is widened "
+                "automatically until its edge no longer matters. "
+                "constant_pressure holds the original pressure at the domain "
+                "half-width, and moves out only if the plume or the front "
+                "reaches it: use it only for real pressure support there, "
+                "because a close edge makes the AoR too small. noflow "
                 "represents sealing faults and gives the largest buildup.",
     "cell": "Fine-grid cell size near the wells. Smaller resolves the plume "
             "edge better and costs runtime; the run warns you if the AoR is "
             "resolved by too few cells.",
     "half": "Half-width of the modelled domain. It must comfortably exceed "
             "the pressure front, or the boundary condition contaminates the "
-            "answer. The run warns you when it is too tight.",
+            "answer. With an infinite boundary this is a minimum and the run "
+            "widens it when needed; otherwise the run warns you when it is "
+            "too tight.",
     "end_year": "How far past the start of injection to simulate. It has to "
                 "run well beyond the end of injection for the plume to "
                 "stabilise, which is what the PISC demonstration rests on.",
@@ -351,8 +357,9 @@ GLOSSARY = [
      "to it."),
     ("Boundary condition",
      "How the model treats the edge of the domain: infinite, constant "
-     "pressure (open aquifer), or no-flow (sealing faults). No-flow gives the "
-     "largest buildup and the largest pressure-front AoR."),
+     "pressure (support at that distance), or no-flow (sealing faults). "
+     "No-flow gives the largest buildup and the largest pressure-front AoR. "
+     "A constant-pressure edge that is too close makes the AoR too small."),
     ("Plume cutoff",
      "The saturation that counts as plume edge. A disclosed modelling choice: "
      "state it in the permit, because a reviewer can and will ask."),

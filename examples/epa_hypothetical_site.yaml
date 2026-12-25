@@ -95,12 +95,13 @@ model:
   engine: ve                    # analytical | ve
   grid:
     # Telescoping: 200 m cells over the well field, growing outward to a
-    # 40 km half-width so the pressure front closes well inside the domain.
+    # 40 km half-width. With an infinite boundary that is a minimum: coarser
+    # cells are added outside until the model edge no longer matters.
     cell_size: 200              # m, the fine cell
     fine_half_width: 6000       # m
     half_width: 40000           # m
     growth: 1.14
-  boundary: constant_pressure   # a closed box never lets pressure dissipate
+  boundary: infinite            # an extensive aquifer; widened as needed
   end_year: 230                 # 30 yr injection + 200 yr post-injection
                                 # long enough to demonstrate that plume
                                 # migration has actually ceased

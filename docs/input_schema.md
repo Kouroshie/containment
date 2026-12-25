@@ -124,7 +124,7 @@ interval with `zone:` and the years it injects there (see `wells`).
 | `permeability` | yes | horizontal |
 | `temperature` | yes | |
 | `salinity_ppm` | yes | or `salinity` with `salinity_unit` (ppm, wt%, molal, fraction) |
-| `initial_pressure` | yes | measured, at the stated datum. The threshold pressure depends on it directly |
+| `initial_pressure` | yes | measured, at the depth where the threshold is evaluated (`threshold.datum`, by default the mid-point of the zone). A pressure from the top of the zone with a mid-point datum makes the threshold too high and the AoR too small |
 | `rock_compressibility` | no | default 4e-6 /psi. Added to the computed brine compressibility |
 | `dip_degrees` | no | default 0 |
 | `dip_azimuth` | no | compass direction the formation dips **towards**: 0 = north, 90 = east. CO2 migrates the opposite way |
@@ -338,10 +338,18 @@ model:
 
 **boundary**
 
-* `infinite` - infinite-acting. For the VE engine, which needs a finite grid,
-  this maps to a far-field constant-pressure edge.
-* `constant_pressure` - pressure pinned at the edge. Appropriate for a
-  laterally extensive formation.
+* `infinite` - infinite-acting, the choice for a laterally extensive formation.
+  The VE engine needs a finite grid, so it adds coarse far-field cells until
+  its constant-pressure edge is too far away to drain the pressure front. Your
+  `half_width` is then a minimum; the run reports the width it used. The width
+  is chosen for the pressure front. In checks with a still wider model the CO2
+  plume area moved by up to 2 % and the PISC year by several years with no
+  trend, so do not rely on one PISC year.
+* `constant_pressure` - the original pressure held at `half_width`. Use it only
+  for a real pressure support at that distance. **An edge that is too close
+  makes the AoR and the PISC period too small**, and the run warns about it.
+  The VE engine still moves this edge out when the plume or the pressure front
+  reaches it, and reports that too.
 * `noflow` - a genuinely closed compartment. **Pressure never dissipates in a
   closed box**, so the post-injection pressure front never shrinks and the
   PISC analysis will say so. Use it only if the reservoir really is
@@ -349,10 +357,13 @@ model:
 
 **grid** - giving `half_width` switches on a telescoping grid: `cell_size`
 cells over `+/- fine_half_width`, growing by `growth` out to `half_width`.
+With `boundary: infinite` coarser cells are added outside that when the
+pressure front needs them; the fine cells do not change.
 Without it you get a uniform `nx` by `ny` grid. If neither is given, the
 domain is sized automatically from the estimated pressure radius.
 
-**output_years** - if omitted, the toolkit builds a schedule that is dense
+**output_years** - the start, stop and rate changes of the wells are always
+added to your list, because the pressure front is largest there. If omitted, the toolkit builds a schedule that is dense
 during injection, lands on every rate change, and spaces logarithmically
 afterwards. Post-injection points spaced more than about five years apart make
 migration rates long-interval averages, and you will be told so.

@@ -94,7 +94,7 @@ model:
     fine_half_width: 18000
     half_width: 95000
     growth: 1.12
-  boundary: constant_pressure
+  boundary: infinite
   end_year: 100                # 20 yr injection + 80 yr post-injection
 
 plume:

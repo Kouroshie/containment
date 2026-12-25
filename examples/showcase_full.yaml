@@ -163,7 +163,7 @@ model:
     fine_half_width: 18000     # ft
     half_width: 85000          # ft, about 16 mi to the domain edge
     growth: 1.12
-  boundary: constant_pressure  # a laterally extensive Gulf Coast sand
+  boundary: infinite           # a laterally extensive Gulf Coast sand
   end_year: 100                # 25 yr injection + 75 yr post-injection
   aor_reevaluation_years: 5    # 40 CFR 146.84(e)
 

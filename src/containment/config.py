@@ -343,13 +343,14 @@ class Project:
         if grid.get("fine_half_width") is not None:
             p.grid_fine_half_width = U.length(float(grid["fine_half_width"]), un.length)
         p.grid_growth = float(grid.get("growth", 1.12))
-        p.boundary = str(mo.get("boundary", "infinite")).lower()
+        p.boundary = _boundary(mo.get("boundary"))
         end_given = mo.get("end_year") is not None
         p.end_time = (U.time(float(mo["end_year"]), un.time) if end_given
                       else p.injection_end() + U.time(REF.PISC_YEARS[0], "yr"))
         p._close_open_schedules()
         if mo.get("output_years"):
-            p.output_times = U.time(np.asarray(mo["output_years"], float), un.time)
+            p.output_times = _with_rate_changes(
+                U.time(np.asarray(mo["output_years"], float), un.time), p.wells, p.end_time)
             p.output_times_given = True
         else:
             p.output_times = _default_output_times(p.end_time, p.wells)
@@ -699,9 +700,15 @@ class Project:
                      f"{U.temperature_out(z.temperature, 'F'):,.0f} degF at mid-zone", basis)
             if not np.isfinite(z.initial_pressure) and np.isfinite(z.top_depth) \
                     and not self.offshore:
-                z.initial_pressure, basis = REF.hydrostatic_pressure(z.top_depth, z.salinity, reg)
+                # at the depth where the threshold is evaluated: a top-of-zone
+                # pressure with a mid-zone datum would make dP_c too high
+                at = (z.top_depth if self.threshold_datum_top
+                      else self.threshold_datum_depth
+                      if np.isfinite(self.threshold_datum_depth) else z.mid_depth)
+                z.initial_pressure, basis = REF.hydrostatic_pressure(at, z.salinity, reg)
                 note("injection zone initial pressure" + tag,
-                     f"{U.pressure_out(z.initial_pressure, 'psi'):,.0f} psi at the top", basis
+                     f"{U.pressure_out(z.initial_pressure, 'psi'):,.0f} psi at "
+                     f"{U.length_out(at, 'ft'):,.0f} ft, the threshold datum", basis
                      + ("; Permian reservoirs are often depleted or over-pressured by offset "
                         "production and disposal, so a measured pressure is much better"
                         if reg == "west_texas" else ""))
@@ -1230,6 +1237,30 @@ def _well_from_dict(w: dict, un: Units, origin: str = "") -> WellSpec:
         # well is open to all of them and its rate gets split by k*h
         zone=str(w.get("zone") or "").strip(),
     )
+
+
+def _boundary(value) -> str:
+    """``model.boundary`` as one of the three names the engines know."""
+    b = str("infinite" if value is None or value == "" else value).strip().lower().replace("-", "_").replace(" ", "_")
+    b = {"open": "infinite", "closed": "noflow", "no_flow": "noflow",
+         "constant": "constant_pressure"}.get(b, b)
+    if b not in ("infinite", "constant_pressure", "noflow"):
+        raise ValueError(f"model.boundary {value!r} is not known: use infinite, "
+                         "constant_pressure or noflow")
+    return b
+
+
+def _with_rate_changes(times: np.ndarray, wells: list[WellSpec], end: float) -> np.ndarray:
+    """Output times plus every rate change, where the pressure peaks.
+
+    The AoR is the envelope of the saved times, so a list that skips the end
+    of injection would miss the largest pressure front.
+    """
+    out = [float(t) for t in times]
+    for t in sorted({float(t) for w in wells for t, _ in w.schedule}):
+        if 0.0 < t <= end and all(abs(t - s) > 60.0 for s in out):
+            out.append(t)
+    return np.array(sorted(out))
 
 
 def _default_output_times(end_time: float, wells: list[WellSpec]) -> np.ndarray:

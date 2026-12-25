@@ -220,7 +220,7 @@ wells:
 model:
   engine: ve                    # analytical | ve
   grid: { nx: 141, ny: 141, cell_size: 500 }
-  boundary: constant_pressure
+  boundary: infinite
   end_year: 100
 
 plume: { cutoff: 0.01, criterion: "column-averaged CO2 saturation >= 0.01" }
